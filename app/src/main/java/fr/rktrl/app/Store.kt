@@ -32,7 +32,7 @@ object Store {
 
     // ------------------------------------------------------------ réglages globaux
     fun saveLang(ctx: Context, l: Int) = prefs(ctx).edit().putInt("lang", l).apply()
-    fun loadLang(ctx: Context): Int = prefs(ctx).getInt("lang", Lang.FR).coerceIn(0, 2)
+    fun loadLang(ctx: Context): Int = prefs(ctx).getInt("lang", Lang.FR).coerceIn(0, Lang.LAST)
 
     private fun settingsToJson(): JSONObject {
         val names = JSONArray()
@@ -312,7 +312,7 @@ object Store {
             saveSeq(ctx, seq)
             saveSettings(ctx)
             saveFx(ctx, fx)
-            if (o.has("lang")) { Lang.current = o.optInt("lang", Lang.FR).coerceIn(0, 2); saveLang(ctx, Lang.current) }
+            if (o.has("lang")) { Lang.current = o.optInt("lang", Lang.FR).coerceIn(0, Lang.LAST); saveLang(ctx, Lang.current) }
             if (o.has("faderLatch")) saveFaderLatch(ctx, o.optBoolean("faderLatch", true))
             true
         } catch (e: Exception) {

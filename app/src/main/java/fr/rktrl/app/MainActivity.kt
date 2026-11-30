@@ -134,10 +134,13 @@ class MainActivity : Activity() {
         val d = TdrDialog(this, "OPTIONS // RKTRL", Tdr.YELLOW)
 
         d.section(tr("LANGUE", "LANGUAGE"))
-        val langs = arrayOf("FRANÇAIS", "ENGLISH", "AUREBESH")
+        // ordre d'affichage : 2 rangées de 3
+        val langs = listOf(Lang.FR to "FRANÇAIS", Lang.EN to "ENGLISH", Lang.DE to "DEUTSCH",
+            Lang.ES to "ESPAÑOL", Lang.JA to "日本語", Lang.AUREBESH to "AUREBESH")
+        langs.chunked(3).forEach { line ->
         val box = LinearLayout(this)
         box.orientation = LinearLayout.HORIZONTAL
-        langs.forEachIndexed { i, name ->
+        line.forEach { (i, name) ->
             val b = TdrButton(this, name, Tdr.YELLOW)
             b.latin = true                      // toujours lisible, même en Aurebesh
             b.active = Lang.current == i
@@ -152,6 +155,7 @@ class MainActivity : Activity() {
             box.addView(b, lp)
         }
         d.row(box, 42)
+        }
         if (Lang.current == Lang.AUREBESH) {
             d.note("Aurebesh font: SilvinoR, SIL Open Font License 1.1", Tdr.DIM)
         }

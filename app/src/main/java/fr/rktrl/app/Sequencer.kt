@@ -230,6 +230,8 @@ class Sequencer(private val midi: MidiHub) {
     @Volatile var fx: Destroyer? = null
 
     var clip: TrackClip? = null
+    /** Partie copiée / coupée avec EDIT (collable autant de fois que voulu). */
+    var part: List<Step>? = null
 
     var onStep: (() -> Unit)? = null
 

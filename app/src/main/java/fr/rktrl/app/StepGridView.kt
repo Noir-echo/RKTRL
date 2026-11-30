@@ -29,6 +29,9 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
     var onEdited: ((Int) -> Unit)? = null
     /** Mode « choisir une case » (début / fin / solo) : un toucher appelle onPick au lieu d'activer le pas. */
     var onPick: ((Int) -> Unit)? = null
+    /** Partie sélectionnée avec EDIT (surlignée), -1 = rien. */
+    var selFrom = -1
+    var selTo = -1
     /** Appui long sur un pas : mode avancé (expression). */
     var onLongPress: ((Int) -> Unit)? = null
     /** Piano roll : si des notes sont choisies, un toucher pose ces notes sur le pas (renvoie true si fait). */
@@ -55,6 +58,28 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
     private var startY = 0f
     private var startVal = 0
     private var moved = false
+
+    /** Surlignage de la partie choisie dans EDIT : fond accent léger + cadre accent. */
+    private fun drawSel(canvas: Canvas, cw: Float, ch: Float) {
+        if (selFrom < 0) return
+        val a = minOf(selFrom, if (selTo < 0) selFrom else selTo)
+        val b = maxOf(selFrom, if (selTo < 0) selFrom else selTo)
+        for (cell in 0 until PAGE_STEPS) {
+            val i = viewPage * PAGE_STEPS + cell
+            if (i < a || i > b) continue
+            val col = cell % 8; val row = cell / 8
+            val l = col * cw + dp(2); val t = row * ch + dp(2)
+            val r = (col + 1) * cw - dp(2); val bt = (row + 1) * ch - dp(2)
+            Tdr.cutPath(path, l, t, r, bt, dp(7))
+            p.style = Paint.Style.FILL
+            p.color = Tdr.ACCENT; p.alpha = 60
+            canvas.drawPath(path, p)
+            p.alpha = 255
+            p.style = Paint.Style.STROKE; p.strokeWidth = dp(3f)
+            canvas.drawPath(path, p)
+        }
+        p.style = Paint.Style.FILL
+    }
 
     private fun cellW() = width / 8f
     private fun cellH() = height / 4f
@@ -189,7 +214,7 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
         if (cw <= 0f || ch <= 0f) return
         val playing = tr.pos
         computeCovered(tr)
-        if (Tdr.field) { drawField(canvas, tr, cw, ch, playing); return }
+        if (Tdr.field) { drawField(canvas, tr, cw, ch, playing); drawSel(canvas, cw, ch); return }
 
         for (cell in 0 until PAGE_STEPS) {
             val i = viewPage * PAGE_STEPS + cell

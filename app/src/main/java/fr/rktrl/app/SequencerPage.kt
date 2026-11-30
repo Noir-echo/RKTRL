@@ -18,7 +18,7 @@ import android.widget.Toast
 /**
  * Page 2 — séquenceur inspiré du Zaquencer (BCR32) :
  * 16 pistes x 1024 pas (pages A/B), réglages par piste, édition NOTE / VEL / DURÉE / ACCORD / COND / RATCH,
- * RANDOM, AUTO, EUCLIDE, COPIER/COLLER, KILL.
+ * RANDOM, AUTO, EUCLIDE, EDIT (copier / couper / coller / annuler), KILL.
  */
 class SequencerPage(private val act: Activity, private val seq: Sequencer) {
 
@@ -48,7 +48,16 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     private lateinit var stLen: Stepper
     private lateinit var stDiv: Stepper
     private lateinit var btnSeq: TdrButton
-    private enum class Pick { NONE, START, END, BOTH_START, BOTH_END, SOLO }
+    private enum class Pick { NONE, START, END, BOTH_START, BOTH_END, SOLO, SEL_START, SEL_END, PASTE_INSERT, PASTE_REPLACE }
+    private enum class Op { COPY, CUT, CUT_SHORTEN, CUT_FILL, DELETE }
+    private var op = Op.COPY
+    private var selStart = -1
+    private lateinit var btnEdit: TdrButton
+
+    /** Historique pour ANNULER (piste, page A/B, contenu). */
+    private class Snap(val track: Int, val page: Int, val steps: Array<Step>, val length: Int, val start: Int, val solo: Int,
+                       val div: Int, val transpose: Int, val dir: Int)
+    private val undo = ArrayDeque<Snap>()
     private var pick = Pick.NONE
     private lateinit var stTr: Stepper
     private lateinit var stTempo: Stepper
@@ -241,21 +250,14 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         stTr = Stepper(c, tr("TRANSPO (±1024)", "TRANSPOSE (±1024)"), -1024, 1024, tr.transpose, editable = true,
             onChange = { tr.transpose = it; grid.invalidate() }, compact = true)
         add(stCh, 40); add(stLen, 40); add(stDiv, 40); add(stTr, 40)
-        btnSeq = TdrButton(c, tr("LECTURE", "PLAYBACK"), Tdr.YELLOW).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showSeqDialog() }
-        add(btnSeq, 34)
-
         btnA = TdrButton(c, "PAGE A", Tdr.CYAN).onClick { setAB(0) }
         btnB = TdrButton(c, "PAGE B", Tdr.CYAN).onClick { setAB(1) }
-        pair(btnA, btnB)
-        pair(
-            TdrButton(c, tr("COPIER", "COPY"), Tdr.GREEN).onClick {
-                seq.copy(tr)
-                toast(tr("Piste ${current + 1} copiée", "Track ${current + 1} copied"))
-            },
-            TdrButton(c, tr("COLLER", "PASTE"), Tdr.GREEN).onClick {
-                if (seq.paste(tr)) { refreshTrack(); toast(tr("Séquence collée", "Sequence pasted")) }
-                else toast(tr("Rien à coller : copie d'abord une piste", "Nothing to paste: copy a track first"))
-            })
+        pair(btnA, btnB, 34)
+
+        btnSeq = TdrButton(c, tr("LECTURE", "PLAYBACK"), Tdr.YELLOW).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showSeqDialog() }
+        add(btnSeq, 32)
+        btnEdit = TdrButton(c, "EDIT", Tdr.GREEN).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showEdit() }
+        add(btnEdit, 32)
         add(TdrButton(c, "AUTO", Tdr.ORANGE).onClick { showAuto() }, 32)
         add(TdrButton(c, tr("EUCLIDIEN", "EUCLIDEAN"), Tdr.VIOLET).onClick { showEuclid() }, 32)
         add(TdrButton(c, "RANDOM", Tdr.MAGENTA).onClick { showRandom() }, 32)
@@ -459,9 +461,21 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             Pick.START, Pick.BOTH_START -> tr("▸ TOUCHE LE DÉBUT", "▸ TAP THE START")
             Pick.END, Pick.BOTH_END -> tr("▸ TOUCHE LA FIN", "▸ TAP THE END")
             Pick.SOLO -> tr("▸ TOUCHE LE PAS SOLO", "▸ TAP THE SOLO STEP")
+            else -> tr("LECTURE", "PLAYBACK")
         }
-        btnSeq.accent = if (m == Pick.NONE) Tdr.YELLOW else Tdr.ACCENT
-        btnSeq.active = m != Pick.NONE
+        val playbackPick = m in listOf(Pick.START, Pick.END, Pick.BOTH_START, Pick.BOTH_END, Pick.SOLO)
+        btnSeq.accent = if (playbackPick) Tdr.ACCENT else Tdr.YELLOW
+        btnSeq.active = playbackPick
+        val editPick = m in listOf(Pick.SEL_START, Pick.SEL_END, Pick.PASTE_INSERT, Pick.PASTE_REPLACE)
+        btnEdit.text = when (m) {
+            Pick.SEL_START -> tr("▸ TOUCHE LE DÉBUT", "▸ TAP THE START")
+            Pick.SEL_END -> tr("▸ TOUCHE LA FIN", "▸ TAP THE END")
+            Pick.PASTE_INSERT, Pick.PASTE_REPLACE -> tr("▸ TOUCHE OÙ COLLER · FINI", "▸ TAP WHERE TO PASTE · DONE")
+            else -> "EDIT"
+        }
+        btnEdit.accent = if (editPick) Tdr.ACCENT else Tdr.GREEN
+        btnEdit.active = editPick
+        if (!editPick || m == Pick.SEL_START) { grid.selFrom = -1; grid.selTo = -1 }
         grid.onPick = if (m == Pick.NONE) null else { i -> onPicked(i) }
         grid.invalidate()
     }
@@ -478,12 +492,185 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
                 if (tr.start > i) tr.start = i
             }
             Pick.SOLO -> tr.solo = i
+            Pick.SEL_START -> {
+                selStart = i
+                grid.selFrom = i; grid.selTo = -1
+                setPick(Pick.SEL_END); return
+            }
+            Pick.SEL_END -> {
+                applyOp(minOf(selStart, i), maxOf(selStart, i))
+                setPick(Pick.NONE)
+                refreshTrack(); return
+            }
+            Pick.PASTE_INSERT, Pick.PASTE_REPLACE -> {
+                pasteAt(i, pick == Pick.PASTE_INSERT)
+                val keep = pick
+                refreshTrack()
+                setPick(keep)                      // reste armé : on peut coller encore
+                return
+            }
             Pick.NONE -> {}
         }
         stLen.update(tr.length, false)
         refreshPageNav()
         tabs.invalidate()
         setPick(Pick.NONE)
+    }
+
+    // ------------------------------------------------------------ EDIT : copier, couper, coller, annuler
+    private fun snapshot() {
+        val t = tr
+        undo.addLast(Snap(current, t.page, Array(MAX_STEPS) { Step().also { s -> s.copyFrom(t.steps[it]) } },
+            t.length, t.start, t.solo, t.div, t.transpose, t.dir))
+        while (undo.size > 20) undo.removeFirst()
+    }
+
+    private fun undoLast(): Boolean {
+        val s = undo.removeLastOrNull() ?: return false
+        val t = seq.tracks[s.track]
+        val dst = t.patterns[s.page]
+        for (i in 0 until MAX_STEPS) dst[i].copyFrom(s.steps[i])
+        t.length = s.length; t.start = s.start; t.solo = s.solo
+        t.div = s.div; t.transpose = s.transpose; t.dir = s.dir
+        t.releaseRequest = true
+        if (s.track != current) selectTrack(s.track)
+        if (t.page != s.page) setAB(s.page)
+        refreshTrack()
+        return true
+    }
+
+    private fun copyRange(a: Int, b: Int): List<Step> = (a..b).map { Step().also { s -> s.copyFrom(tr.steps[it]) } }
+
+    /** Applique l'opération choisie dans EDIT sur les pas a..b (inclus). */
+    private fun applyOp(a: Int, b: Int) {
+        val t = tr
+        val st = t.steps
+        val n = b - a + 1
+        snapshot()
+        when (op) {
+            Op.COPY -> { seq.part = copyRange(a, b); undo.removeLastOrNull() }
+            Op.CUT -> { seq.part = copyRange(a, b); for (i in a..b) st[i].reset() }
+            Op.DELETE -> for (i in a..b) st[i].reset()
+            Op.CUT_SHORTEN -> {
+                seq.part = copyRange(a, b)
+                for (i in a until MAX_STEPS) if (i + n < MAX_STEPS) st[i].copyFrom(st[i + n]) else st[i].reset()
+                // le point de fin recule avec la partie déplacée
+                val inside = (minOf(b, t.length - 1) - a + 1).coerceAtLeast(0)
+                t.length = (t.length - inside).coerceAtLeast(1)
+                if (t.start > b) t.start -= n else if (t.start >= a) t.start = a
+                t.start = t.start.coerceIn(0, t.length - 1)
+                if (t.solo in a..b) t.solo = -1 else if (t.solo > b) t.solo -= n
+                stLen.update(t.length, false)
+            }
+            Op.CUT_FILL -> {
+                seq.part = copyRange(a, b)
+                // remplit avec la mesure (16 pas) qui précède la sélection, répétée
+                val unit = minOf(16, a)
+                for (k in 0 until n) {
+                    if (unit == 0) st[a + k].reset() else st[a + k].copyFrom(st[a - unit + (k % unit)])
+                }
+            }
+        }
+        t.releaseRequest = true
+        toast(when (op) {
+            Op.COPY -> tr("$n pas copiés", "$n steps copied")
+            Op.CUT -> tr("$n pas coupés", "$n steps cut")
+            Op.CUT_SHORTEN -> tr("$n pas coupés, la suite est remontée", "$n steps cut, the rest moved back")
+            Op.CUT_FILL -> tr("$n pas coupés et remplis", "$n steps cut and filled")
+            Op.DELETE -> tr("$n pas supprimés", "$n steps deleted")
+        })
+    }
+
+    /** Partie à coller : celle copiée avec EDIT, sinon la séquence entière copiée. */
+    private fun pasteSource(): List<Step>? =
+        seq.part ?: seq.clip?.let { c -> (0 until c.length).map { Step().also { s -> s.copyFrom(c.steps[it]) } } }
+
+    private fun pasteAt(i: Int, insert: Boolean) {
+        val src = pasteSource() ?: return
+        val t = tr
+        val st = t.steps
+        val n = src.size
+        snapshot()
+        if (insert) {
+            // décale ce qui était là après la partie collée
+            for (k in MAX_STEPS - 1 downTo i + n) st[k].copyFrom(st[k - n])
+            t.length = if (i < t.length) minOf(MAX_STEPS, t.length + n) else maxOf(t.length, minOf(MAX_STEPS, i + n))
+            if (t.start >= i) t.start = minOf(t.start + n, t.length - 1)
+            if (t.solo >= i) t.solo = -1
+        } else {
+            t.length = maxOf(t.length, minOf(MAX_STEPS, i + n))
+        }
+        for (k in 0 until n) if (i + k < MAX_STEPS) st[i + k].copyFrom(src[k])
+        stLen.update(t.length, false)
+        t.releaseRequest = true
+    }
+
+    private fun showEdit() {
+        val c: Context = act
+        val d = TdrDialog(c, tr("EDIT // PISTE ${current + 1}", "EDIT // TRACK ${current + 1}"), Tdr.GREEN)
+        fun two(a: Pair<String, () -> Unit>, b: Pair<String, () -> Unit>?, enabledB: Boolean = true, acc: Int = Tdr.GREEN) {
+            val row = LinearLayout(c)
+            row.orientation = LinearLayout.HORIZONTAL
+            val l1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); l1.rightMargin = c.dpi(6)
+            row.addView(TdrButton(c, a.first, acc).onClick { a.second() }, l1)
+            if (b != null) {
+                val bb = TdrButton(c, b.first, acc).onClick { b.second() }
+                bb.isEnabled = enabledB
+                row.addView(bb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            } else row.addView(View(c), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            d.row(row, 40)
+        }
+        fun select(o: Op) { op = o; d.dismiss(); setPick(Pick.SEL_START) }
+
+        d.section(tr("SÉQUENCE ENTIÈRE", "WHOLE SEQUENCE"))
+        two(tr("COPIER SÉQUENCE", "COPY SEQUENCE") to {
+                seq.copy(tr); d.dismiss()
+                toast(tr("Piste ${current + 1} copiée", "Track ${current + 1} copied"))
+            },
+            tr("COLLER SÉQUENCE", "PASTE SEQUENCE") to {
+                snapshot()
+                if (seq.paste(tr)) { refreshTrack(); toast(tr("Séquence collée", "Sequence pasted")) }
+                else { undo.removeLastOrNull(); toast(tr("Rien à coller : copie d'abord une piste", "Nothing to paste: copy a track first")) }
+                d.dismiss()
+            }, seq.clip != null)
+
+        d.section(tr("PARTIE", "PART"))
+        d.note(tr("Choisis une action, puis touche le premier pas et le dernier pas de la partie dans la grille.",
+            "Pick an action, then tap the first and the last step of the part in the grid."))
+        two(tr("COPIER UNE PARTIE", "COPY A PART") to { select(Op.COPY) },
+            tr("COUPER UNE PARTIE", "CUT A PART") to { select(Op.CUT) })
+        two(tr("COUPER ET RACCOURCIR", "CUT AND SHORTEN") to { select(Op.CUT_SHORTEN) },
+            tr("COUPER ET REMPLIR", "CUT AND FILL") to { select(Op.CUT_FILL) })
+        two(tr("SUPPRIMER UNE PARTIE", "DELETE A PART") to { select(Op.DELETE) }, null)
+        d.note(tr("Raccourcir : ce qui suit remonte et la fin de la séquence recule d'autant. Remplir : la partie est remplacée par la mesure (16 pas) qui la précède.",
+            "Shorten: what follows moves back and the sequence end moves back too. Fill: the part is replaced by the bar (16 steps) just before it."))
+
+        d.section(tr("COLLER", "PASTE"))
+        val has = pasteSource() != null
+        val what = seq.part?.let { tr("Partie en mémoire : ${it.size} pas.", "Part in memory: ${it.size} steps.") }
+            ?: if (seq.clip != null) tr("En mémoire : la séquence copiée.", "In memory: the copied sequence.")
+            else tr("Rien en mémoire : copie ou coupe d'abord.", "Nothing in memory: copy or cut first.")
+        d.note(what + " " + tr("Touche ensuite un pas pour coller, autant de fois que tu veux. Appuie sur EDIT pour finir.",
+            "Then tap a step to paste, as many times as you like. Press EDIT when done."))
+        val row = LinearLayout(c)
+        row.orientation = LinearLayout.HORIZONTAL
+        val pIns = TdrButton(c, tr("COLLER ET DÉPLACER", "PASTE AND MOVE"), Tdr.GREEN).onClick { d.dismiss(); setPick(Pick.PASTE_INSERT) }
+        val pRep = TdrButton(c, tr("COLLER ET REMPLACER", "PASTE AND REPLACE"), Tdr.GREEN).onClick { d.dismiss(); setPick(Pick.PASTE_REPLACE) }
+        pIns.isEnabled = has; pRep.isEnabled = has
+        val l1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); l1.rightMargin = c.dpi(6)
+        row.addView(pIns, l1)
+        row.addView(pRep, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        d.row(row, 40)
+
+        d.section(tr("ANNULER", "UNDO"))
+        val bUndo = d.button(tr("ANNULER LA DERNIÈRE ACTION", "UNDO LAST ACTION"), Tdr.ACCENT) {
+            d.dismiss()
+            if (!undoLast()) toast(tr("Rien à annuler", "Nothing to undo"))
+        }
+        bUndo.isEnabled = undo.isNotEmpty()
+
+        d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
+        d.show()
     }
 
     private fun showSeqDialog() {

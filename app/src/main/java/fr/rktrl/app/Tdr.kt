@@ -19,11 +19,21 @@ object Lang {
     const val FR = 0
     const val EN = 1
     const val AUREBESH = 2
+    const val DE = 3
+    const val ES = 4
+    const val JA = 5
+    const val LAST = 5
     var current = FR
 }
 
-/** Texte selon la langue : français, ou anglais (aussi utilisé en Aurebesh). */
-fun tr(fr: String, en: String): String = if (Lang.current == Lang.FR) fr else en
+/** Texte selon la langue : français, anglais (aussi en Aurebesh), ou traduction allemande / espagnole / japonaise. */
+fun tr(fr: String, en: String): String = when (Lang.current) {
+    Lang.FR -> fr
+    Lang.DE -> I18n.t(0, en)
+    Lang.ES -> I18n.t(1, en)
+    Lang.JA -> I18n.t(2, en)
+    else -> en
+}
 
 /** Réglages globaux de l'appli (sauvegardés dans les préférences et le fichier de sauvegarde). */
 object Settings {

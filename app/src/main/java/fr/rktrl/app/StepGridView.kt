@@ -31,6 +31,8 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
     var onPick: ((Int) -> Unit)? = null
     /** Partie sélectionnée avec EDIT (surlignée), -1 = rien. */
     var selFrom = -1
+    /** Curseur d'enregistrement pas à pas (MIDI IN), -1 = aucun. */
+    var cursor = -1
     var selTo = -1
     /** Appui long sur un pas : mode avancé (expression). */
     var onLongPress: ((Int) -> Unit)? = null
@@ -61,6 +63,18 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
 
     /** Surlignage de la partie choisie dans EDIT : fond accent léger + cadre accent. */
     private fun drawSel(canvas: Canvas, cw: Float, ch: Float) {
+        val cur = cursor
+        if (cur >= 0 && cur / PAGE_STEPS == viewPage) {
+            val cell = cur % PAGE_STEPS
+            val col = cell % 8; val row = cell / 8
+            Tdr.cutPath(path, col * cw + dp(1), row * ch + dp(1), (col + 1) * cw - dp(1), (row + 1) * ch - dp(1), dp(7))
+            p.style = Paint.Style.STROKE; p.strokeWidth = dp(4f)
+            p.color = Tdr.ACCENT
+            canvas.drawPath(path, p)
+            // petit repère ● REC dans le coin
+            p.style = Paint.Style.FILL
+            canvas.drawCircle(col * cw + dp(9), row * ch + dp(9), dp(3.5f), p)
+        }
         if (selFrom < 0) return
         val a = minOf(selFrom, if (selTo < 0) selFrom else selTo)
         val b = maxOf(selFrom, if (selTo < 0) selFrom else selTo)

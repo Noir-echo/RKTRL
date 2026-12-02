@@ -27,6 +27,10 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     var onLink: (() -> Unit)? = null
     /** Écoute d'une note du piano roll (canal, note, appuyé/relâché). */
     var onPreview: ((ch: Int, note: Int, on: Boolean) -> Unit)? = null
+    /** MIDI IN : renvoi d'une note vers une machine (canal, note, vélocité ; 0 = relâchée). */
+    var onThru: ((ch: Int, note: Int, vel: Int) -> Unit)? = null
+    /** Une entrée MIDI (clavier maître) est-elle choisie ? */
+    var hasInput: () -> Boolean = { false }
 
     private var current = 0
     private var follow = true
@@ -53,6 +57,14 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     private var op = Op.COPY
     private var selStart = -1
     private lateinit var btnEdit: TdrButton
+    private lateinit var btnRec: TdrButton
+    private var recArmed = false
+    /** Notes tenues au clavier : note → (pas, début, piste). */
+    private class Held(val step: Int, val t0: Long, val track: Int)
+    private val held = HashMap<Int, Held>()
+    private val thruCh = HashMap<Int, Int>()
+    private var chordStep = -1
+    private var chordTime = 0L
 
     /** Historique pour ANNULER (piste, page A/B, contenu). */
     private class Snap(val track: Int, val page: Int, val steps: Array<Step>, val length: Int, val start: Int, val solo: Int,
@@ -177,7 +189,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         grid = StepGridView(c)
         grid.onEdited = { tabs.invalidate() }
         grid.onLongPress = { showStepExpression(it) }
-        grid.stamp = { i -> stampNotes(i) }
+        grid.stamp = { i -> if (recArmed && !seq.running) { grid.cursor = i; grid.invalidate(); true } else stampNotes(i) }
         center.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val nav = LinearLayout(c)
@@ -257,7 +269,8 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         btnSeq = TdrButton(c, tr("LECTURE", "PLAYBACK"), Tdr.YELLOW).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showSeqDialog() }
         add(btnSeq, 32)
         btnEdit = TdrButton(c, "EDIT", Tdr.GREEN).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showEdit() }
-        add(btnEdit, 32)
+        btnRec = TdrButton(c, "● REC", Tdr.RED).onClick { toggleRec() }
+        pair(btnEdit, btnRec, 32)
         add(TdrButton(c, "AUTO", Tdr.ORANGE).onClick { showAuto() }, 32)
         add(TdrButton(c, tr("EUCLIDIEN", "EUCLIDEAN"), Tdr.VIOLET).onClick { showEuclid() }, 32)
         add(TdrButton(c, "RANDOM", Tdr.MAGENTA).onClick { showRandom() }, 32)
@@ -499,8 +512,12 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             }
             Pick.SEL_END -> {
                 applyOp(minOf(selStart, i), maxOf(selStart, i))
-                setPick(Pick.NONE)
-                refreshTrack(); return
+                refreshTrack()
+                // option : enchaîner directement sur COLLER (sauf après SUPPRIMER)
+                val next = if (op == Op.DELETE) Pick.NONE else when (Settings.autoPaste) {
+                    1 -> Pick.PASTE_INSERT; 2 -> Pick.PASTE_REPLACE; else -> Pick.NONE
+                }
+                setPick(next); return
             }
             Pick.PASTE_INSERT, Pick.PASTE_REPLACE -> {
                 pasteAt(i, pick == Pick.PASTE_INSERT)
@@ -662,6 +679,12 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         row.addView(pRep, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         d.row(row, 40)
 
+        d.section(tr("APRÈS COPIER / COUPER", "AFTER COPY / CUT"))
+        d.body.addView(choiceGrid(c, arrayOf(tr("RIEN", "NOTHING"), tr("COLLER ET DÉPLACER", "PASTE AND MOVE"), tr("COLLER ET REMPLACER", "PASTE AND REPLACE")),
+            3, Settings.autoPaste, Tdr.GREEN) { Settings.autoPaste = it; Store.saveSettings(act) })
+        d.note(tr("Une fois la partie copiée ou coupée, le mode coller choisi s'active tout seul : touche simplement où coller.",
+            "Once the part is copied or cut, the chosen paste mode turns on by itself: just tap where to paste."))
+
         d.section(tr("ANNULER", "UNDO"))
         val bUndo = d.button(tr("ANNULER LA DERNIÈRE ACTION", "UNDO LAST ACTION"), Tdr.ACCENT) {
             d.dismiss()
@@ -671,6 +694,81 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
 
         d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
         d.show()
+    }
+
+    // ------------------------------------------------------------ MIDI IN : enregistrement depuis un clavier maître
+    private fun toggleRec() {
+        if (!recArmed && !hasInput()) {
+            toast(tr("Choisis d'abord un clavier dans LINK › MIDI IN", "First pick a keyboard in LINK › MIDI IN"))
+            onLink?.invoke(); return
+        }
+        recArmed = !recArmed
+        btnRec.active = recArmed
+        btnRec.accent = if (recArmed) Tdr.ACCENT else Tdr.RED
+        held.clear(); chordStep = -1
+        if (recArmed) {
+            snapshot()                                   // ANNULER efface tout l'enregistrement
+            if (grid.cursor < 0) grid.cursor = tr.start.coerceIn(0, tr.length - 1)
+            toast(if (seq.running) tr("REC en direct : joue, les notes se placent sur le pas le plus proche", "Live REC: play, notes land on the nearest step")
+                else tr("REC pas à pas : chaque note (ou accord) remplit la case puis avance. Touche une case pour déplacer le curseur.",
+                    "Step REC: each note (or chord) fills the step then moves on. Tap a step to move the cursor."))
+        } else grid.cursor = -1
+        grid.invalidate()
+    }
+
+    /** Note reçue du clavier maître (thread principal). */
+    fun onMidiIn(ch: Int, note: Int, vel: Int) {
+        if (Settings.inChannel != 0 && ch != Settings.inChannel) return
+        val t = tr
+        // renvoi vers la machine de la piste, pour entendre ce qu'on joue
+        if (Settings.inThru) {
+            if (vel > 0) { thruCh[note] = t.channel; onThru?.invoke(t.channel, note, vel) }
+            else onThru?.invoke(thruCh.remove(note) ?: t.channel, note, 0)
+        }
+        if (!recArmed) return
+        val n = (note - t.transpose).coerceIn(0, 127)
+        val now = System.nanoTime()
+        if (vel > 0) {
+            val idx: Int
+            if (seq.running && t.pos >= 0) {
+                // direct : pas le plus proche (le suivant si on est dans la 2e moitié du pas)
+                val late = t.stepNanos > 0 && now - t.posTime > t.stepNanos / 2
+                var i = t.pos
+                if (late) { i = t.pos + 1; if (i >= t.length) i = t.start.coerceIn(0, t.length - 1) }
+                idx = i
+                if (idx != t.pos) t.skipOnce = idx      // déjà entendu en direct : pas de doublon au passage
+            } else {
+                if (grid.cursor < 0) grid.cursor = t.start.coerceIn(0, t.length - 1)
+                idx = grid.cursor
+            }
+            val st = t.steps[idx]
+            // accord : notes arrivées ensemble (ou tenues ensemble en pas à pas) = même case
+            val sameChord = idx == chordStep && (held.isNotEmpty() || now - chordTime < 60_000_000L)
+            if (sameChord && st.on) st.setNotes(st.allNotes() + n)
+            else {
+                st.reset(); st.on = true; st.setNotes(listOf(n)); st.dur = Durs.DEFAULT
+            }
+            st.vel = maxOf(if (sameChord) st.vel else 1, vel.coerceIn(1, 127))
+            chordStep = idx; chordTime = now
+            held[note] = Held(idx, now, current)
+        } else {
+            val h = held.remove(note) ?: return
+            if (seq.running && t.stepNanos > 0 && h.track == current) {
+                // durée réelle de la note, en % d'un pas
+                val pct = ((now - h.t0) * 100 / t.stepNanos).toInt().coerceAtLeast(10)
+                val st = t.steps[h.step]
+                val d = Durs.nearest(pct)
+                if (Durs.pct[d] > Durs.pct[st.dur.coerceIn(0, Durs.LAST)] || held.values.none { it.step == h.step }) st.dur = d
+            }
+            if (!seq.running && held.isEmpty()) {
+                // pas à pas : accord terminé → case suivante
+                var nx = grid.cursor + 1
+                if (nx >= t.length) nx = t.start.coerceIn(0, t.length - 1)
+                grid.cursor = nx
+                if (nx / PAGE_STEPS != grid.viewPage) goPage(nx / PAGE_STEPS)
+            }
+        }
+        grid.invalidate()
     }
 
     private fun showSeqDialog() {

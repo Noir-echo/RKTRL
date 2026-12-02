@@ -71,6 +71,11 @@ class SeqTrack(index: Int) {
     /** SOLO : seul ce pas joue (-1 = désactivé). */
     @Volatile var solo = -1
     @Volatile var pos = -1
+    /** Moment (nanoTime) où le pas en cours a démarré et durée d'un pas : pour placer les notes jouées en direct. */
+    @Volatile var posTime = 0L
+    @Volatile var stepNanos = 0L
+    /** Pas qui vient d'être enregistré en direct : on ne le rejoue pas à son premier passage (évite le doublon). */
+    @Volatile var skipOnce = -1
     @Volatile var releaseRequest = false
     internal var loop = 0
     internal var counter = 0
@@ -397,13 +402,17 @@ class Sequencer(private val midi: MidiHub) {
                 val speed = fxx?.speed(ch) ?: 1.0
                 val stepDur = beat / Divs.perBeat[tr.div.coerceIn(0, Divs.perBeat.size - 1)] / speed
                 advance(tr, fxx?.reverse(ch) == true)
+                tr.posTime = now
+                tr.stepNanos = stepDur.toLong()
                 val sw = swing / 100.0
                 val thisDur = if (count[ti] % 2L == 0L) stepDur * 2 * sw else stepDur * 2 * (1 - sw)
                 val idx = (fxx?.scatter(ch, tr.pos, tr.length) ?: tr.pos).coerceIn(0, MAX_STEPS - 1)
                 val st = tr.steps[idx]
 
                 val soloOk = tr.solo < 0 || idx == tr.solo
-                if (st.on && !tr.mute && soloOk && Conds.pass(st.cond, tr.loop)) {
+                val skip = tr.skipOnce == idx
+                if (skip) tr.skipOnce = -1
+                if (!skip && st.on && !tr.mute && soloOk && Conds.pass(st.cond, tr.loop)) {
                     val x = st.extra
                     var notes = if (x == null) Chords.notes((st.note + tr.transpose).coerceIn(0, 127), st.chord)
                         else (listOf(0) + x.toList()).map { st.note + tr.transpose + it }.filter { it in 0..127 }

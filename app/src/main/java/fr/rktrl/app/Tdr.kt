@@ -50,6 +50,11 @@ object Settings {
     var soberBg = 0xFF0A0A0C.toInt()
     var soberMain = 0xFFFFE100.toInt()
     var soberAccent = 0xFFFF2A2A.toInt()
+    /** EDIT : après COPIER / COUPER, passer directement en mode coller (0 non, 1 coller et déplacer, 2 coller et remplacer). */
+    var autoPaste = 0
+    /** MIDI IN : canal écouté (0 = tous) et renvoi des notes jouées vers le canal de la piste. */
+    var inChannel = 0
+    var inThru = true
 
     /** « 01 » ou « 01 BASSE » selon que le canal a un nom. */
     fun channelLabel(ch: Int): String {

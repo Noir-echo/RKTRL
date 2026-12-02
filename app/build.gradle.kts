@@ -13,8 +13,8 @@ android {
         applicationId = "fr.rktrl.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "2.6"
+        versionCode = 16
+        versionName = "2.8"
     }
 
     // Clé de signature : JAMAIS dans le dépôt. Sur GitHub, elle vient des « secrets » du dépôt

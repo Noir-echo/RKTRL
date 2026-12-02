@@ -58,6 +58,8 @@ class MainActivity : Activity() {
         setContentView(root)
 
         midi.statusListeners.add { updateStatus() }
+        // MIDI IN : notes du clavier maître vers le séquenceur (enregistrement + renvoi)
+        midi.noteInListeners.add { ch, n, v -> if (::seqPage.isInitialized) seqPage.onMidiIn(ch, n, v) }
         midi.ccListeners.add { ch, cc, v -> ctrl.onExternalCC(ch, cc, v); fx.observeCC(ch, cc, v) }
         seq.onStep = {
             seqPage.onStep()
@@ -101,6 +103,8 @@ class MainActivity : Activity() {
         }
         ctrl.onLink = { showDeviceDialog() }
         seqPage.onPreview = { ch, n, on -> if (on) midi.noteOn(ch, n, 100) else midi.noteOff(ch, n) }
+        seqPage.onThru = { ch, n, v -> if (v > 0) midi.noteOn(ch, n, v) else midi.noteOff(ch, n) }
+        seqPage.hasInput = { midi.hasInput }
         seqPage.onLink = { showDeviceDialog() }
         fxPage.onLink = { showDeviceDialog() }
 
@@ -383,6 +387,83 @@ class MainActivity : Activity() {
                 }
             }
         }
+
+        // ---- MIDI IN : clavier maître / contrôleur pour enregistrer dans le séquenceur
+        d.section(tr("MIDI IN · CLAVIER MAÎTRE", "MIDI IN · MASTER KEYBOARD"))
+        d.note(midi.inName?.let { tr("Entrée : ", "Input: ") + it.uppercase() }
+            ?: tr("Aucune entrée. Choisis le clavier qui servira à enregistrer dans le séquenceur.",
+                "No input. Pick the keyboard you will use to record into the sequencer."), Tdr.WHITE)
+        // 1) l'appareil LINK lui-même (ex. SEQTRAK en Bluetooth avec un clavier branché dessus)
+        if (midi.linkCanInput) {
+            val lbl = (midi.connectedName ?: "LINK") + " (LINK)"
+            val b = d.button("⇥  " + lbl.uppercase(), Tdr.GREEN) {
+                if (midi.useLinkAsInput()) {
+                    if (Settings.inChannel == 0) toast(tr("Conseil : règle le clavier et le CANAL ÉCOUTÉ sur un canal que la machine n'utilise pas (ex. 16)",
+                        "Tip: set the keyboard and the LISTEN CHANNEL to a channel the machine doesn't use (e.g. 16)"))
+                }
+                d.dismiss()
+            }
+            b.active = midi.inName == lbl
+            d.note(tr("Choisis l'appareil LINK si ton clavier est branché dessus : ses notes arrivent par la même liaison (Bluetooth ou USB). Règle alors le clavier et le CANAL ÉCOUTÉ sur un canal que la machine n'utilise pas, pour ne pas enregistrer ce qu'elle joue elle-même.",
+                "Pick the LINK device if your keyboard is plugged into it: its notes come through the same connection (Bluetooth or USB). Then set the keyboard and the LISTEN CHANNEL to a channel the machine doesn't use, so what it plays itself isn't recorded."))
+        }
+        // 2) clavier Bluetooth à part
+        val bleIn = LinearLayout(this)
+        bleIn.orientation = LinearLayout.VERTICAL
+        val foundIn = HashSet<String>()
+        val scanIn = d.button(tr("ᛒ  SCANNER UN CLAVIER BLUETOOTH", "ᛒ  SCAN FOR A BLUETOOTH KEYBOARD"), Tdr.GREEN) {}
+        d.body.addView(bleIn)
+        scanIn.onClick {
+            withBlePermission {
+                val err = midi.startBleScan(
+                    onFound = { dev, name ->
+                        if (foundIn.add(dev.address)) {
+                            val b = TdrButton(this, "⇥  ᛒ ${name.uppercase()}", Tdr.GREEN).onClick {
+                                midi.openBluetoothInput(dev, name) { toast(tr("Échec de la connexion Bluetooth", "Bluetooth connection failed")) }
+                                d.dismiss()
+                            }
+                            b.latin = true
+                            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpi(40))
+                            lp.topMargin = dpi(4)
+                            bleIn.addView(b, lp)
+                        }
+                    },
+                    onEnd = { scanIn.active = false }
+                )
+                if (err != null) toast(err) else scanIn.active = true
+            }
+        }
+        // 3) claviers USB
+        val ins = midi.listInputs()
+        if (ins.isEmpty()) d.note(tr("Aucun clavier USB détecté (OTG ou hub).", "No USB keyboard found (OTG or hub)."))
+        ins.forEach { (info, port) ->
+            val base = midi.nameOf(info)
+            val label = if (info.outputPortCount > 1) "$base · PORT ${port + 1}" else base
+            val b = d.button("⇥  " + label.uppercase(), Tdr.GREEN) {
+                midi.openInput(info, port, label) { toast(tr("Impossible d'ouvrir ", "Cannot open ") + label) }
+                d.dismiss()
+            }
+            b.active = midi.inName == label
+        }
+        d.note(tr("Seules les notes de cette entrée sont enregistrées : ce que jouent les machines branchées en sortie n'entre jamais dans le séquenceur.",
+            "Only notes from this input are recorded: what the machines on the output play never goes into the sequencer."))
+        run {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            val stIn = Stepper(this, tr("CANAL ÉCOUTÉ", "LISTEN CHANNEL"), 0, 16, Settings.inChannel,
+                fmt = { if (it == 0) tr("TOUS", "ALL") else "%02d".format(it) },
+                onChange = { Settings.inChannel = it; Store.saveSettings(this) }, compact = true)
+            val bThru = TdrButton(this, "THRU", Tdr.GREEN)
+            bThru.active = Settings.inThru
+            bThru.onClick { Settings.inThru = !Settings.inThru; bThru.active = Settings.inThru; Store.saveSettings(this) }
+            val l1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); l1.rightMargin = dpi(6)
+            row.addView(stIn, l1)
+            row.addView(bThru, LinearLayout.LayoutParams(dpi(90), ViewGroup.LayoutParams.MATCH_PARENT))
+            d.row(row, 42)
+            d.note(tr("THRU : les notes jouées au clavier sont renvoyées sur le canal de la piste choisie, pour l'entendre.",
+                "THRU: notes played on the keyboard are sent to the selected track's channel so you can hear them."))
+        }
+        if (midi.hasInput) d.button(tr("DÉCONNECTER L'ENTRÉE", "DISCONNECT INPUT"), Tdr.MAGENTA) { midi.closeInput(); d.dismiss() }
 
         if (midi.isConnected) d.action(tr("DÉCONNECTER", "DISCONNECT"), Tdr.MAGENTA) { midi.close(); d.dismiss() }
         d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }

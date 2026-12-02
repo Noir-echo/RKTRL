@@ -40,12 +40,16 @@ object Store {
         return JSONObject().put("chNames", names).put("clock", Settings.midiClock)
             .put("th2", Settings.theme).put("fPaper", Settings.fieldPaper).put("fAcc", Settings.fieldAccent).put("sBg", Settings.soberBg).put("sMain", Settings.soberMain)
             .put("sAcc", Settings.soberAccent).put("fxVis", Settings.fxVisuals)
+            .put("autoPaste", Settings.autoPaste).put("inCh", Settings.inChannel).put("inThru", Settings.inThru)
     }
 
     private fun settingsFromJson(o: JSONObject) {
         o.optJSONArray("chNames")?.let { a -> for (i in 0 until 16) Settings.channelNames[i] = a.optString(i, "").take(16) }
         Settings.midiClock = o.optBoolean("clock", true)
         Settings.fxVisuals = o.optBoolean("fxVis", true)
+        Settings.autoPaste = o.optInt("autoPaste", 0).coerceIn(0, 2)
+        Settings.inChannel = o.optInt("inCh", 0).coerceIn(0, 16)
+        Settings.inThru = o.optBoolean("inThru", true)
         Settings.fieldPaper = o.optInt("fPaper", Settings.fieldPaper)
         Settings.fieldAccent = o.optInt("fAcc", Settings.fieldAccent)
         if (o.has("th2")) {

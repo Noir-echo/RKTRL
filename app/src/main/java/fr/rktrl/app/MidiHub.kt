@@ -42,6 +42,110 @@ class MidiHub(private val ctx: Context) {
     val isConnected: Boolean get() = input != null
 
     val statusListeners = ArrayList<() -> Unit>()
+    /** MIDI IN (clavier maître) : note (canal, note, vélocité ; 0 = relâchée). */
+    val noteInListeners = ArrayList<(Int, Int, Int) -> Unit>()
+
+    // ---------- entrée séparée : clavier maître ----------
+    private var inDevice: MidiDevice? = null      // null si on réutilise l'appareil principal
+    private var inPort: MidiOutputPort? = null
+    /** L'entrée écoute directement le port déjà ouvert de l'appareil LINK (rien à fermer en plus). */
+    private var inShared = false
+    var inName: String? = null
+        private set
+    val hasInput: Boolean get() = inPort != null
+
+    /** Ne lit que les notes ; les messages des machines branchées en sortie ne sont jamais enregistrés. */
+    private val keyReceiver = object : MidiReceiver() {
+        private var status = 0
+        private var d1 = -1
+        override fun onSend(msg: ByteArray, offset: Int, count: Int, timestamp: Long) {
+            for (n in offset until offset + count) {
+                val b = msg[n].toInt() and 0xFF
+                if (b >= 0xF8) continue
+                if (b >= 0x80) { status = if (b < 0xF0) b else 0; d1 = -1; continue }
+                if (status == 0) continue
+                val type = status and 0xF0
+                if (type == 0xC0 || type == 0xD0) { d1 = -1; continue }
+                if (d1 < 0) { d1 = b; continue }
+                val first = d1; d1 = -1
+                val ch = (status and 0x0F) + 1
+                val vel = if (type == 0x90) b else if (type == 0x80) 0 else continue
+                main.post { noteInListeners.forEach { it(ch, first, vel) } }
+            }
+        }
+    }
+
+    /** Appareils qui envoient du MIDI (claviers, contrôleurs) : (appareil, port). */
+    @Suppress("DEPRECATION")
+    fun listInputs(): List<Pair<MidiDeviceInfo, Int>> =
+        manager?.devices?.filter { it.outputPortCount > 0 }?.flatMap { info -> (0 until info.outputPortCount).map { info to it } } ?: emptyList()
+
+    /** Nom de l'appareil LINK s'il peut servir d'entrée (il envoie du MIDI). */
+    val linkCanInput: Boolean get() = synchronized(lock) { output != null }
+
+    /**
+     * Entrée = l'appareil déjà connecté dans LINK (USB ou Bluetooth), par ex. un SEQTRAK
+     * qui fait suivre les notes d'un clavier branché dessus.
+     */
+    fun useLinkAsInput(): Boolean {
+        closeInput()
+        val out = synchronized(lock) { output } ?: return false
+        out.connect(keyReceiver)
+        inPort = out; inShared = true
+        inName = (connectedName ?: "LINK") + " (LINK)"
+        notifyStatus()
+        return true
+    }
+
+    /** Clavier maître en Bluetooth MIDI, ouvert à part de l'appareil LINK. */
+    @SuppressLint("MissingPermission")
+    fun openBluetoothInput(bt: BluetoothDevice, name: String, onFail: () -> Unit) {
+        val m = manager ?: return onFail()
+        closeInput()
+        try {
+            m.openBluetoothDevice(bt, { dev ->
+                if (dev == null || dev.info.outputPortCount == 0) { try { dev?.close() } catch (_: Exception) {}; onFail(); return@openBluetoothDevice }
+                val p = try { dev.openOutputPort(0) } catch (e: Exception) { null }
+                if (p == null) { try { dev.close() } catch (_: Exception) {}; onFail(); return@openBluetoothDevice }
+                p.connect(keyReceiver)
+                inDevice = dev; inPort = p; inName = "ᛒ $name"
+                notifyStatus()
+            }, main)
+        } catch (e: SecurityException) { onFail() }
+    }
+
+    fun openInput(info: MidiDeviceInfo, port: Int, label: String, onFail: () -> Unit) {
+        closeInput()
+        val main0 = synchronized(lock) { device }
+        if (main0 != null && main0.info.id == info.id && port == 0 && linkCanInput) {
+            useLinkAsInput(); inName = label; notifyStatus(); return
+        }
+        if (main0 != null && main0.info.id == info.id) {
+            // même appareil que la sortie (interface USB à plusieurs ports…)
+            val p = try { main0.openOutputPort(port) } catch (e: Exception) { null } ?: return onFail()
+            p.connect(keyReceiver)
+            inPort = p; inName = label
+            notifyStatus(); return
+        }
+        val m = manager ?: return onFail()
+        m.openDevice(info, { dev ->
+            if (dev == null) { onFail(); return@openDevice }
+            val p = try { dev.openOutputPort(port) } catch (e: Exception) { null }
+            if (p == null) { try { dev.close() } catch (_: Exception) {}; onFail(); return@openDevice }
+            p.connect(keyReceiver)
+            inDevice = dev; inPort = p; inName = label
+            notifyStatus()
+        }, main)
+    }
+
+    fun closeInput() {
+        try { inPort?.disconnect(keyReceiver) } catch (_: Exception) {}
+        if (!inShared) try { inPort?.close() } catch (_: Exception) {}
+        inShared = false
+        try { inDevice?.close() } catch (_: Exception) {}
+        inPort = null; inDevice = null; inName = null
+        notifyStatus()
+    }
     val ccListeners = ArrayList<(Int, Int, Int) -> Unit>()
 
     // ---------- réception ----------
@@ -78,8 +182,10 @@ class MidiHub(private val ctx: Context) {
         manager?.registerDeviceCallback(object : MidiManager.DeviceCallback() {
             override fun onDeviceRemoved(info: MidiDeviceInfo) {
                 if (device?.info?.id == info.id) {
+                    if (inDevice == null && inPort != null) closeInput()
                     close()
                 }
+                if (inDevice?.info?.id == info.id) closeInput()
             }
         }, main)
     }
@@ -113,6 +219,7 @@ class MidiHub(private val ctx: Context) {
     }
 
     private fun attach(dev: MidiDevice, name: String) {
+        if (inDevice == null && inPort != null) closeInput()     // l'entrée utilisait l'ancien appareil
         close()
         synchronized(lock) {
             device = dev
@@ -130,6 +237,7 @@ class MidiHub(private val ctx: Context) {
     }
 
     fun close() {
+        if (inDevice == null && inPort != null) closeInput()
         synchronized(lock) {
             try { output?.disconnect(receiver) } catch (_: Exception) {}
             try { output?.close() } catch (_: Exception) {}

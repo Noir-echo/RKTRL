@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -24,6 +25,7 @@ class MainActivity : Activity() {
         private const val REQ_BLE = 42
         private const val REQ_SAVE = 43
         private const val REQ_LOAD = 44
+        private const val REQ_MIDI = 46
     }
 
     private lateinit var midi: MidiHub
@@ -32,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var seqPage: SequencerPage
     private lateinit var fxPage: DestroyPage
     private lateinit var fx: Destroyer
+    private lateinit var macros: MacroPlayer
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     private lateinit var root: FrameLayout
     private var page = 0
     private var pendingBle: (() -> Unit)? = null
@@ -50,6 +54,9 @@ class MainActivity : Activity() {
         Store.loadSeq(this, seq)
         fx = Destroyer(midi, seq)
         Store.loadFx(this, fx)
+        Store.loadMacros(this)
+        macros = MacroPlayer(midi, seq) { ch, cc, v -> ui.post { if (::ctrl.isInitialized) ctrl.onMacroValue(ch, cc, v) } }
+        macros.onStateChanged = { ui.post { if (::ctrl.isInitialized) ctrl.refreshMacros() } }
         seq.fx = fx
         fx.knownCC = { ch, cc -> ctrl.knownValue(ch, cc) }
 
@@ -60,6 +67,8 @@ class MainActivity : Activity() {
         midi.statusListeners.add { updateStatus() }
         // MIDI IN : notes du clavier maître vers le séquenceur (enregistrement + renvoi)
         midi.noteInListeners.add { ch, n, v -> if (::seqPage.isInitialized) seqPage.onMidiIn(ch, n, v) }
+        // contrôleur matériel : ses CC pilotent les boutons appris (MIDI LEARN)
+        midi.ccInListeners.add { ch, cc, v -> if (::ctrl.isInitialized) ctrl.onControllerCC(ch, cc, v) }
         midi.ccListeners.add { ch, cc, v -> ctrl.onExternalCC(ch, cc, v); fx.observeCC(ch, cc, v) }
         seq.onStep = {
             seqPage.onStep()
@@ -81,6 +90,7 @@ class MainActivity : Activity() {
         root.setBackgroundColor(Tdr.BG)
         window.decorView.setBackgroundColor(Tdr.BG)
         ctrl = ControllerPage(this, midi, seq)
+        ctrl.macros = macros
         seqPage = SequencerPage(this, seq)
         fxPage = DestroyPage(this, fx, seq)
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
@@ -209,6 +219,44 @@ class MainActivity : Activity() {
         d.button(tr("SAUVEGARDER", "SAVE"), Tdr.CYAN) { d.dismiss(); startSave() }
         d.button(tr("CHARGER UNE SAUVEGARDE", "LOAD A BACKUP"), Tdr.CYAN) { d.dismiss(); startLoad() }
 
+        d.section(tr("FICHIER MIDI", "MIDI FILE"))
+        d.note(tr("Importe la mélodie d'un fichier .mid dans une piste du séquenceur : tu choisis la partie du fichier, la piste, le canal et le tempo.",
+            "Imports the melody of a .mid file into a sequencer track: you choose the part of the file, the track, the channel and the tempo."))
+        d.button(tr("IMPORTER UN FICHIER MIDI", "IMPORT A MIDI FILE"), Tdr.CYAN) {
+            d.dismiss()
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            i.addCategory(Intent.CATEGORY_OPENABLE)
+            i.type = "*/*"
+            i.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/midi", "audio/x-midi", "audio/mid", "application/x-midi", "application/octet-stream"))
+            try { startActivityForResult(i, REQ_MIDI) } catch (e: Exception) { toast(tr("Impossible d'ouvrir l'explorateur", "Cannot open file picker")) }
+        }
+
+        // ---- crédits, tout en bas, en petit
+        val credit = Tdr.label(this, tr("RKTRL créé par Noir Echo", "RKTRL created by Noir Echo"), 9f, Tdr.DIM, Tdr.mono)
+        credit.gravity = Gravity.CENTER
+        credit.setPadding(0, dpi(18), 0, dpi(4))
+        d.body.addView(credit)
+        run {
+            val links = listOf("INSTAGRAM" to "https://www.instagram.com/noir.echo.sound",
+                "YOUTUBE" to "https://www.youtube.com/channel/UCZFteftgVkgHHguWoJG1QwA",
+                "TIKTOK" to "https://www.tiktok.com/@noir.echo.sound",
+                "SOUNDCLOUD" to "https://soundcloud.com/noir-echo")
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            links.forEachIndexed { k, (name, url) ->
+                val b = TdrButton(this, name, Tdr.DIM)
+                b.latin = true
+                b.onClick {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
+                    catch (e: Exception) { toast(url) }
+                }
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                if (k < links.size - 1) lp.rightMargin = dpi(4)
+                row.addView(b, lp)
+            }
+            d.row(row, 28)
+        }
+
         d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
         d.setOnDismissListener { hideSystemBars() }
         d.show()
@@ -293,6 +341,25 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
+            REQ_MIDI -> try {
+                val bytes = contentResolver.openInputStream(uri)?.use { inp ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val n = inp.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > 4_000_000) throw java.io.IOException("trop gros")
+                        buf.write(chunk, 0, n)
+                    }
+                    buf.toByteArray()
+                } ?: ByteArray(0)
+                showPage(1)
+                seqPage.showMidiImport(bytes)
+            } catch (e: Exception) {
+                toast(tr("Impossible de lire ce fichier", "Cannot read this file"))
+            }
             REQ_SAVE -> try {
                 contentResolver.openOutputStream(uri, "wt")?.use { it.write(Store.exportAll(this, seq, fx).toByteArray()) }
                 toast(tr("Sauvegarde enregistrée", "Backup saved"))
@@ -389,7 +456,7 @@ class MainActivity : Activity() {
         }
 
         // ---- MIDI IN : clavier maître / contrôleur pour enregistrer dans le séquenceur
-        d.section(tr("MIDI IN · CLAVIER MAÎTRE", "MIDI IN · MASTER KEYBOARD"))
+        d.section(tr("MIDI IN · CLAVIER / CONTRÔLEUR", "MIDI IN · KEYBOARD / CONTROLLER"))
         d.note(midi.inName?.let { tr("Entrée : ", "Input: ") + it.uppercase() }
             ?: tr("Aucune entrée. Choisis le clavier qui servira à enregistrer dans le séquenceur.",
                 "No input. Pick the keyboard you will use to record into the sequencer."), Tdr.WHITE)
@@ -521,6 +588,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        macros.shutdown()
         seq.stop()
         fx.shutdown()
         midi.stopBleScan()

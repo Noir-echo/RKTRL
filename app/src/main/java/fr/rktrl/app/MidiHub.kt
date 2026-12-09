@@ -44,6 +44,8 @@ class MidiHub(private val ctx: Context) {
     val statusListeners = ArrayList<() -> Unit>()
     /** MIDI IN (clavier maître) : note (canal, note, vélocité ; 0 = relâchée). */
     val noteInListeners = ArrayList<(Int, Int, Int) -> Unit>()
+    /** MIDI IN : CC d'un contrôleur matériel (canal, CC, valeur). */
+    val ccInListeners = ArrayList<(Int, Int, Int) -> Unit>()
 
     // ---------- entrée séparée : clavier maître ----------
     private var inDevice: MidiDevice? = null      // null si on réutilise l'appareil principal
@@ -69,6 +71,7 @@ class MidiHub(private val ctx: Context) {
                 if (d1 < 0) { d1 = b; continue }
                 val first = d1; d1 = -1
                 val ch = (status and 0x0F) + 1
+                if (type == 0xB0) { main.post { ccInListeners.forEach { it(ch, first, b) } }; continue }
                 val vel = if (type == 0x90) b else if (type == 0x80) 0 else continue
                 main.post { noteInListeners.forEach { it(ch, first, vel) } }
             }

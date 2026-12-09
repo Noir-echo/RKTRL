@@ -55,6 +55,8 @@ object Settings {
     /** MIDI IN : canal écouté (0 = tous) et renvoi des notes jouées vers le canal de la piste. */
     var inChannel = 0
     var inThru = true
+    /** Enregistrement au clavier (et macros) : true = jeu libre (pas parfaitement sur la grille), false = accroché aux pas. */
+    var recFree = false
 
     /** « 01 » ou « 01 BASSE » selon que le canal a un nom. */
     fun channelLabel(ch: Int): String {

@@ -11,7 +11,9 @@ class KnobConfig(
     var min: Int = 0,
     var max: Int = 127,
     var label: String = "",
-    var value: Int = 0
+    var value: Int = 0,
+    /** MIDI LEARN : bouton du contrôleur matériel qui pilote ce bouton (canal << 7 | CC), -1 = aucun. */
+    var learn: Int = -1
 )
 
 object CcNames {
@@ -40,7 +42,7 @@ object Store {
         return JSONObject().put("chNames", names).put("clock", Settings.midiClock)
             .put("th2", Settings.theme).put("fPaper", Settings.fieldPaper).put("fAcc", Settings.fieldAccent).put("sBg", Settings.soberBg).put("sMain", Settings.soberMain)
             .put("sAcc", Settings.soberAccent).put("fxVis", Settings.fxVisuals)
-            .put("autoPaste", Settings.autoPaste).put("inCh", Settings.inChannel).put("inThru", Settings.inThru)
+            .put("autoPaste", Settings.autoPaste).put("inCh", Settings.inChannel).put("inThru", Settings.inThru).put("recFree", Settings.recFree)
     }
 
     private fun settingsFromJson(o: JSONObject) {
@@ -50,6 +52,7 @@ object Store {
         Settings.autoPaste = o.optInt("autoPaste", 0).coerceIn(0, 2)
         Settings.inChannel = o.optInt("inCh", 0).coerceIn(0, 16)
         Settings.inThru = o.optBoolean("inThru", true)
+        Settings.recFree = o.optBoolean("recFree", false)
         Settings.fieldPaper = o.optInt("fPaper", Settings.fieldPaper)
         Settings.fieldAccent = o.optInt("fAcc", Settings.fieldAccent)
         if (o.has("th2")) {
@@ -106,7 +109,7 @@ object Store {
         knobs.forEach {
             arr.put(JSONObject()
                 .put("ch", it.channel).put("cc", it.cc).put("min", it.min).put("max", it.max)
-                .put("label", it.label).put("value", it.value))
+                .put("label", it.label).put("value", it.value).put("learn", it.learn))
         }
         return arr
     }
@@ -119,7 +122,8 @@ object Store {
             KnobConfig(
                 o.optInt("ch", 1).coerceIn(1, 16), o.optInt("cc", 7).coerceIn(0, 127),
                 o.optInt("min", 0).coerceIn(0, 127), o.optInt("max", 127).coerceIn(0, 127),
-                o.optString("label", "").take(24), o.optInt("value", 0).coerceIn(0, 127)
+                o.optString("label", "").take(24), o.optInt("value", 0).coerceIn(0, 127),
+                o.optInt("learn", -1).coerceIn(-1, 16 * 128 + 127)
             )
         }
     }
@@ -148,7 +152,7 @@ object Store {
             if (s.isDefault()) continue
             a.put(JSONArray().put(i).put(if (s.on) 1 else 0).put(s.note).put(s.vel).put(s.dur).put(s.chord).put(s.cond).put(s.ratch)
                 .put(s.pan).put(s.mod).put(s.bend).put(if (s.accent) 1 else 0).put(if (s.slide) 1 else 0)
-                .put(s.extra?.let { x -> JSONArray().also { j -> x.forEach { j.put(it) } } } ?: JSONArray()))
+                .put(s.extra?.let { x -> JSONArray().also { j -> x.forEach { j.put(it) } } } ?: JSONArray()).put(s.micro))
         }
         return a
     }
@@ -178,6 +182,7 @@ object Store {
                 val iv = IntArray(x.length()) { x.optInt(it, 0).coerceIn(1, 127) }
                 s.extra = iv
             }
+            s.micro = e.optInt(14, 0).coerceIn(0, 95)
         }
     }
 
@@ -288,6 +293,13 @@ object Store {
     }
 
     // ------------------------------------------------------------ fichier de sauvegarde complet
+    // ------------------------------------------------------------ macros (automations du controller)
+    fun saveMacros(ctx: Context) = prefs(ctx).edit().putString("macros", Macros.toJson().toString()).apply()
+    fun loadMacros(ctx: Context) {
+        val s = prefs(ctx).getString("macros", null) ?: return
+        try { Macros.fromJson(JSONArray(s)) } catch (_: Exception) {}
+    }
+
     fun exportAll(ctx: Context, seq: Sequencer, fx: Destroyer): String {
         val o = JSONObject()
             .put("app", "RKTRL").put("version", VERSION)
@@ -298,6 +310,7 @@ object Store {
             .put("fx", fxToJson(fx))
             .put("lang", Lang.current)
             .put("faderLatch", loadFaderLatch(ctx))
+            .put("macros", Macros.toJson())
         return o.toString()
     }
 
@@ -316,6 +329,7 @@ object Store {
             saveSeq(ctx, seq)
             saveSettings(ctx)
             saveFx(ctx, fx)
+            o.optJSONArray("macros")?.let { Macros.fromJson(it); saveMacros(ctx) }
             if (o.has("lang")) { Lang.current = o.optInt("lang", Lang.FR).coerceIn(0, Lang.LAST); saveLang(ctx, Lang.current) }
             if (o.has("faderLatch")) saveFaderLatch(ctx, o.optBoolean("faderLatch", true))
             true

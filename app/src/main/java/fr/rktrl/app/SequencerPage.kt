@@ -270,6 +270,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         add(btnSeq, 32)
         btnEdit = TdrButton(c, "EDIT", Tdr.GREEN).onClick { if (pick != Pick.NONE) setPick(Pick.NONE) else showEdit() }
         btnRec = TdrButton(c, "● REC", Tdr.RED).onClick { toggleRec() }
+        btnRec.setOnLongClickListener { showRecOptions(); true }
         pair(btnEdit, btnRec, 32)
         add(TdrButton(c, "AUTO", Tdr.ORANGE).onClick { showAuto() }, 32)
         add(TdrButton(c, tr("EUCLIDIEN", "EUCLIDEAN"), Tdr.VIOLET).onClick { showEuclid() }, 32)
@@ -709,11 +710,89 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         if (recArmed) {
             snapshot()                                   // ANNULER efface tout l'enregistrement
             if (grid.cursor < 0) grid.cursor = tr.start.coerceIn(0, tr.length - 1)
-            toast(if (seq.running) tr("REC en direct : joue, les notes se placent sur le pas le plus proche", "Live REC: play, notes land on the nearest step")
+            toast(if (seq.running) (if (Settings.recFree) tr("REC en direct · LIBRE : les notes gardent ton placement exact (appui long sur REC pour changer)", "Live REC · FREE: notes keep your exact timing (long-press REC to change)")
+                    else tr("REC en direct · GRILLE : les notes s'accrochent au pas le plus proche (appui long sur REC pour changer)", "Live REC · GRID: notes snap to the nearest step (long-press REC to change)"))
                 else tr("REC pas à pas : chaque note (ou accord) remplit la case puis avance. Touche une case pour déplacer le curseur.",
                     "Step REC: each note (or chord) fills the step then moves on. Tap a step to move the cursor."))
         } else grid.cursor = -1
         grid.invalidate()
+    }
+
+    // ------------------------------------------------------------ IMPORT D'UN FICHIER MIDI
+    /** Fichier .mid choisi dans les options : on choisit la partie, la piste, le canal et le tempo. */
+    fun showMidiImport(bytes: ByteArray) {
+        val c: Context = act
+        val f = try { MidiFile(bytes) } catch (e: Exception) { null }
+        if (f == null || f.parts.isEmpty()) {
+            toast(tr("Fichier MIDI illisible ou sans notes", "Unreadable MIDI file or no notes")); return
+        }
+        val d = TdrDialog(c, tr("IMPORT // FICHIER MIDI", "IMPORT // MIDI FILE"), Tdr.CYAN)
+        d.section(tr("1 · PARTIE DU FICHIER", "1 · PART OF THE FILE"))
+        var part = 0
+        val labels = f.parts.map { pt ->
+            val nm = pt.name.ifBlank { tr("PISTE ", "TRACK ") + (pt.track + 1) }
+            "${nm.uppercase()} · CH %02d · ${pt.notes.size} NOTES".format(pt.channel)
+        }.toTypedArray()
+        d.body.addView(choiceGrid(c, labels, 1, 0, Tdr.CYAN) { part = it })
+
+        d.section(tr("2 · DESTINATION", "2 · DESTINATION"))
+        var target = current
+        val stCanal = Stepper(c, tr("CANAL MIDI", "MIDI CHANNEL"), 1, 16, seq.tracks[current].channel,
+            fmt = { Settings.channelLabel(it) }, onChange = {})
+        val stTrack = Stepper(c, tr("PISTE DU SÉQUENCEUR", "SEQUENCER TRACK"), 1, TRACKS, current + 1, onChange = {
+            target = it - 1; stCanal.update(seq.tracks[target].channel, false)
+        })
+        d.row(stTrack, 40)
+        d.row(stCanal, 40)
+        d.note(tr("La piste choisie est remplacée (page A ou B en cours). ANNULER dans EDIT revient en arrière.",
+            "The chosen track is replaced (current page A or B). UNDO in EDIT takes you back."))
+
+        d.section(tr("3 · TEMPO ET PLACEMENT", "3 · TEMPO AND TIMING"))
+        var useTempo = false
+        val tempoTxt = f.bpm?.let { tr("UTILISER LE TEMPO DU FICHIER ($it BPM)", "USE THE FILE TEMPO ($it BPM)") }
+            ?: tr("PAS DE TEMPO DANS CE FICHIER", "NO TEMPO IN THIS FILE")
+        val bTempo = TdrButton(c, tempoTxt, Tdr.CYAN)
+        bTempo.isEnabled = f.bpm != null
+        bTempo.onClick { useTempo = !useTempo; bTempo.active = useTempo }
+        d.row(bTempo, 38)
+        var free = false
+        d.body.addView(choiceGrid(c, arrayOf(tr("ACCROCHÉ À LA GRILLE", "SNAPPED TO GRID"), tr("PLACEMENT LIBRE", "FREE TIMING")), 2, 0, Tdr.CYAN) { free = it == 1 })
+        d.note(tr("1 pas = 1 double croche. Les notes jouées ensemble deviennent un accord. PLACEMENT LIBRE garde le groove du fichier (notes un peu avant / après le temps).",
+            "1 step = one 16th note. Notes played together become a chord. FREE TIMING keeps the file's groove (notes slightly ahead / behind the beat)."))
+
+        d.action(tr("ANNULER", "CANCEL"), Tdr.DIM) { d.dismiss() }
+        d.action(tr("IMPORTER", "IMPORT"), primary = true) {
+            if (target != current) selectTrack(target)
+            snapshot()
+            val t = seq.tracks[target]
+            t.channel = stCanal.value
+            t.div = Divs.D16
+            t.start = 0; t.solo = -1
+            val (len, dropped) = MidiFile.toSteps(f.parts[part], f.ppq, free, t.steps, t.transpose)
+            t.length = len
+            t.releaseRequest = true
+            if (useTempo) f.bpm?.let { seq.bpm = it.coerceIn(20, 300); refreshTempo() }
+            refreshTrack()
+            header.invalidate()
+            toast(tr("Importé : $len pas", "Imported: $len steps") +
+                if (dropped > 0) tr(" ($dropped notes au-delà de 1024 pas ignorées)", " ($dropped notes beyond 1024 steps skipped)") else "")
+            d.dismiss()
+        }
+        d.show()
+    }
+
+    /** Appui long sur REC : jeu libre ou accroché à la grille. */
+    private fun showRecOptions() {
+        val c: Context = act
+        val d = TdrDialog(c, tr("REC // OPTIONS", "REC // OPTIONS"), Tdr.RED)
+        d.section(tr("PLACEMENT DES NOTES EN DIRECT", "LIVE NOTE PLACEMENT"))
+        d.body.addView(choiceGrid(c, arrayOf(tr("GRILLE", "GRID"), tr("LIBRE", "FREE")), 2, if (Settings.recFree) 1 else 0, Tdr.ACCENT) {
+            Settings.recFree = it == 1; Store.saveSettings(act)
+        })
+        d.note(tr("GRILLE : chaque note s'accroche au pas le plus proche. LIBRE : la note garde ton placement exact, un peu avant ou après le temps, comme un vrai jeu. Le pas à pas (séquenceur à l'arrêt) remplit toujours les cases une par une.",
+            "GRID: each note snaps to the nearest step. FREE: the note keeps your exact timing, slightly ahead or behind the beat, like real playing. Step entry (sequencer stopped) always fills the steps one by one."))
+        d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
+        d.show()
     }
 
     /** Note reçue du clavier maître (thread principal). */
@@ -730,8 +809,13 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         val now = System.nanoTime()
         if (vel > 0) {
             val idx: Int
-            if (seq.running && t.pos >= 0) {
-                // direct : pas le plus proche (le suivant si on est dans la 2e moitié du pas)
+            var micro = 0
+            if (seq.running && t.pos >= 0 && Settings.recFree) {
+                // direct LIBRE : pas en cours + décalage exact dans le pas
+                idx = t.pos
+                if (t.stepNanos > 0) micro = ((now - t.posTime) * 100 / t.stepNanos).toInt().coerceIn(0, 95)
+            } else if (seq.running && t.pos >= 0) {
+                // direct GRILLE : pas le plus proche (le suivant si on est dans la 2e moitié du pas)
                 val late = t.stepNanos > 0 && now - t.posTime > t.stepNanos / 2
                 var i = t.pos
                 if (late) { i = t.pos + 1; if (i >= t.length) i = t.start.coerceIn(0, t.length - 1) }
@@ -747,6 +831,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             if (sameChord && st.on) st.setNotes(st.allNotes() + n)
             else {
                 st.reset(); st.on = true; st.setNotes(listOf(n)); st.dur = Durs.DEFAULT
+                st.micro = micro
             }
             st.vel = maxOf(if (sameChord) st.vel else 1, vel.coerceIn(1, 127))
             chordStep = idx; chordTime = now

@@ -50,6 +50,13 @@ class ControllerPage(private val act: Activity, private val midi: MidiHub, priva
     private lateinit var btnUndo: TdrButton
     private lateinit var btnPlay: TdrButton
 
+    /** Lecteur des macros 1–4 (créé une seule fois par l'activité). */
+    var macros: MacroPlayer? = null
+    private val macroBtns = ArrayList<TdrButton>()
+    private var recSlot = -1
+    private var recStart = 0L
+    private val recEvents = ArrayList<Triple<Int, Long, Int>>()      // (clé canal/CC, temps, valeur)
+
     var onGoSequencer: (() -> Unit)? = null
     var onGoDestroy: (() -> Unit)? = null
     var onLogo: (() -> Unit)? = null
@@ -166,6 +173,24 @@ class ControllerPage(private val act: Activity, private val midi: MidiHub, priva
             applyLatch()
             true
         }
+        // MACROS 1–4 : appui = lancer / relancer (vide : réglages) · appui long = réglages
+        val mrow = LinearLayout(c)
+        mrow.orientation = LinearLayout.HORIZONTAL
+        for (n in 0 until 4) {
+            val b = TdrButton(c, "${n + 1}", Tdr.WHITE)
+            b.latin = true
+            b.onClick { onMacroTap(n) }
+            b.setOnLongClickListener { showMacroEditor(n); true }
+            macroBtns.add(b)
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            if (n < 3) lp.rightMargin = c.dpi(4)
+            mrow.addView(b, lp)
+        }
+        val mlp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, c.dpi(34))
+        mlp.bottomMargin = c.dpi(5)
+        infoCol.addView(mrow, mlp)
+        refreshMacros()
+
         infoCol.addView(btnLatch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, c.dpi(44)))
 
         fader = FaderView(c)
@@ -297,6 +322,13 @@ class ControllerPage(private val act: Activity, private val midi: MidiHub, priva
 
     private fun queueCC(ch: Int, cc: Int, v: Int) {
         val key = (ch shl 7) or cc
+        if (recSlot >= 0) {
+            // enregistrement d'une macro : démarre au premier mouvement
+            val now = System.nanoTime()
+            if (recEvents.isEmpty()) recStart = now
+            recEvents.add(Triple(key, now, v))
+            if (now - recStart > sixteenth() * MACRO_MAX_STEPS) stopMacroRec()
+        }
         pendingCC[key] = v
         sentAt[key] = android.os.SystemClock.uptimeMillis()
         if (!flushPosted) { flushPosted = true; ccHandler.postDelayed(flush, 6) }
@@ -372,6 +404,186 @@ class ControllerPage(private val act: Activity, private val midi: MidiHub, priva
                 if (j != source && j in caught && abs(mapped(k, fader.pos) - v) >= 0.5f) caught.remove(j)
             }
         }
+    }
+
+    private fun toast(s: String) = android.widget.Toast.makeText(act, s, android.widget.Toast.LENGTH_SHORT).show()
+
+    // ---- MACROS (automations) ------------------------------------------------
+    private fun sixteenth(): Double = 60_000_000_000.0 / seq.bpm.coerceIn(20, 300) / 4.0
+
+    /** Valeur envoyée par une macro : l'écran suit (rafraîchi au plus toutes les 40 ms). */
+    fun onMacroValue(ch: Int, cc: Int, v: Int) {
+        val key = (ch shl 7) or cc
+        sentAt[key] = android.os.SystemClock.uptimeMillis()
+        knobs.forEachIndexed { j, k ->
+            if (k.channel == ch && k.cc == cc) {
+                k.value = v
+                if (j in caught && abs(mapped(k, fader.pos) - v) >= 0.5f) caught.remove(j)
+            }
+        }
+        if (!refreshPosted) { refreshPosted = true; ccHandler.postDelayed({ refreshPosted = false; refreshAll() }, 40) }
+    }
+    private var refreshPosted = false
+
+    fun refreshMacros() {
+        macroBtns.forEachIndexed { n, b ->
+            val m = Macros.slots[n]
+            val rec = recSlot == n
+            b.text = if (rec) "● ${n + 1}" else "${n + 1}"
+            b.accent = if (rec) Tdr.RED else if (m.isEmpty()) Tdr.DIM else Tdr.WHITE
+            b.active = rec || macros?.isPlaying(n) == true
+            b.invalidate()
+        }
+    }
+
+    private fun onMacroTap(n: Int) {
+        when {
+            recSlot == n -> stopMacroRec()
+            recSlot >= 0 -> { stopMacroRec(); }
+            Macros.slots[n].isEmpty() -> showMacroEditor(n)
+            else -> macros?.trigger(n)
+        }
+        refreshMacros()
+    }
+
+    private fun startMacroRec(n: Int) {
+        recSlot = n
+        recEvents.clear()
+        toast(tr("REC macro ${n + 1} : bouge le fader (ou ton contrôleur). L'enregistrement démarre au premier mouvement. Touche ${n + 1} pour arrêter.",
+            "REC macro ${n + 1}: move the fader (or your controller). Recording starts with the first move. Tap ${n + 1} to stop."))
+        refreshMacros()
+    }
+
+    private fun stopMacroRec() {
+        val n = recSlot
+        if (n < 0) return
+        recSlot = -1
+        val m = Macros.slots[n]
+        if (recEvents.isEmpty()) { toast(tr("Rien n'a bougé : macro inchangée", "Nothing moved: macro unchanged")); refreshMacros(); return }
+        val s16 = sixteenth()
+        val tickN = s16 / MACRO_TPS
+        // GRILLE : départ calé sur la double croche du séquenceur s'il tourne, points accrochés aux pas
+        var t0 = recStart
+        if (!m.free && seq.running) {
+            val ref = seq.tracks.firstOrNull { it.pos >= 0 && it.div == Divs.D16 } ?: seq.tracks.firstOrNull { it.pos >= 0 }
+            if (ref != null && ref.posTime > 0) t0 = ref.posTime + (Math.floor((recStart - ref.posTime) / s16) * s16).toLong()
+        }
+        m.clear()
+        var lastTick = 0
+        for ((key, t, v) in recEvents) {
+            var tick = ((t - t0) / tickN).roundToInt().coerceAtLeast(0)
+            if (!m.free) tick = (tick.toFloat() / MACRO_TPS).roundToInt() * MACRO_TPS
+            if (tick >= MACRO_MAX_STEPS * MACRO_TPS) continue
+            m.lane(key)[tick] = v
+            lastTick = maxOf(lastTick, tick)
+        }
+        // longueur arrondie au temps supérieur (4 pas)
+        m.length = (((lastTick / MACRO_TPS) + 1 + 3) / 4 * 4).coerceIn(4, MACRO_MAX_STEPS)
+        recEvents.clear()
+        Store.saveMacros(act)
+        toast(tr("Macro ${n + 1} enregistrée : ${m.length} pas", "Macro ${n + 1} recorded: ${m.length} steps"))
+        refreshMacros()
+    }
+
+    private fun keyLabel(key: Int): String {
+        val ch = key shr 7; val cc = key and 0x7F
+        val k = knobs.firstOrNull { it.channel == ch && it.cc == cc }
+        return (k?.label?.takeIf { it.isNotBlank() } ?: CcNames.of(cc)) + " · CH %02d CC %d".format(ch, cc)
+    }
+
+    /** Réglages d'une macro : enregistrement en direct, programmation à la main, test, effacement. */
+    private fun showMacroEditor(n: Int) {
+        val c: Context = act
+        val m = Macros.slots[n]
+        val d = TdrDialog(c, "MACRO // ${n + 1}", Tdr.ACCENT)
+        val status = d.note("", Tdr.WHITE)
+        fun refreshStatus() {
+            status.text = if (m.isEmpty()) tr("Macro vide.", "Empty macro.")
+                else tr("${m.length} pas · ", "${m.length} steps · ") + m.lanes.filter { (_, a) -> a.any { it >= 0 } }.keys.joinToString(" / ") { keyLabel(it) }
+        }
+        refreshStatus()
+
+        d.section(tr("PLACEMENT", "TIMING"))
+        d.body.addView(choiceGrid(c, arrayOf(tr("GRILLE", "GRID"), tr("LIBRE", "FREE")), 2, if (m.free) 1 else 0, Tdr.ACCENT) {
+            m.free = it == 1; Store.saveMacros(act)
+        })
+        d.note(tr("GRILLE : l'enregistrement s'accroche aux pas et la macro démarre sur la prochaine double croche du séquenceur. LIBRE : placement exact, départ immédiat.",
+            "GRID: recording snaps to steps and the macro starts on the sequencer's next 16th. FREE: exact timing, starts immediately."))
+
+        d.section(tr("EN DIRECT", "LIVE"))
+        d.button(tr("● ENREGISTRER EN DIRECT", "● RECORD LIVE"), Tdr.RED) { d.dismiss(); startMacroRec(n) }
+
+        d.section(tr("PROGRAMMER", "PROGRAM"))
+        val lane = MacroLaneView(c)
+        lane.macro = m
+        var knobIdx = selected.firstOrNull() ?: 0
+        m.lanes.keys.firstOrNull { k -> m.lanes[k]?.any { it >= 0 } == true }?.let { key ->
+            knobs.indexOfFirst { (it.channel shl 7 or it.cc) == key }.takeIf { it >= 0 }?.let { knobIdx = it }
+        }
+        fun keyOf(i: Int) = (knobs[i].channel shl 7) or knobs[i].cc
+        lane.key = keyOf(knobIdx)
+        lane.onEdit = { refreshStatus(); Store.saveMacros(act) }
+        val stKnob = Stepper(c, tr("PARAMÈTRE (BOUTON)", "PARAMETER (KNOB)"), 1, Store.KNOBS, knobIdx + 1,
+            fmt = { "%03d · ".format(it) + keyLabel(keyOf(it - 1)) },
+            onChange = { lane.key = keyOf(it - 1); lane.invalidate() })
+        d.row(stKnob, 40)
+        val stLen = Stepper(c, tr("LONGUEUR (PAS)", "LENGTH (STEPS)"), 1, MACRO_MAX_STEPS, m.length,
+            onChange = { m.length = it; lane.invalidate(); refreshStatus(); Store.saveMacros(act) })
+        d.row(stLen, 40)
+        d.row(lane, 150)
+        val tools = LinearLayout(c)
+        tools.orientation = LinearLayout.HORIZONTAL
+        val bErase = TdrButton(c, tr("GOMME", "ERASER"), Tdr.WHITE)
+        bErase.onClick { lane.erase = !lane.erase; bErase.active = lane.erase }
+        val bClearLane = TdrButton(c, tr("EFFACER CE PARAMÈTRE", "CLEAR THIS PARAMETER"), Tdr.WHITE).onClick {
+            m.lanes.remove(lane.key); lane.invalidate(); refreshStatus(); Store.saveMacros(act)
+        }
+        val bTest = TdrButton(c, tr("▶ TESTER", "▶ TEST"), Tdr.ACCENT).onClick { macros?.trigger(n) }
+        listOf(bErase, bClearLane, bTest).forEachIndexed { k, b ->
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, if (k == 1) 1.6f else 1f)
+            if (k < 2) lp.rightMargin = c.dpi(6)
+            tools.addView(b, lp)
+        }
+        d.row(tools, 38)
+        d.note(tr("Dessine au doigt la valeur de chaque pas : entre deux points, la valeur glisse toute seule (ex. pas 4 : le cutoff monte puis redescend). Une macro peut piloter plusieurs paramètres : change de bouton et dessine une autre ligne. Les boutons 1 à 4 au-dessus de LATCH la relancent.",
+            "Draw each step's value with your finger: between two points the value glides by itself (e.g. step 4: the cutoff rises then falls). A macro can drive several parameters: pick another knob and draw another line. Buttons 1 to 4 above LATCH relaunch it."))
+
+        d.action(tr("EFFACER LA MACRO", "CLEAR MACRO"), Tdr.MAGENTA) {
+            macros?.stop(n); m.clear(); Store.saveMacros(act); refreshMacros(); d.dismiss()
+        }
+        d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
+        d.setOnDismissListener { Store.saveMacros(act); refreshMacros() }
+        d.show()
+    }
+
+    // ---- MIDI LEARN : un contrôleur matériel pilote les boutons
+    private var learning = -1
+    private var onLearned: (() -> Unit)? = null
+
+    /** CC reçu du contrôleur choisi dans LINK › MIDI IN. */
+    fun onControllerCC(ch: Int, cc: Int, v: Int) {
+        val key = (ch shl 7) or cc
+        if (learning >= 0) {
+            // le même bouton matériel ne pilote qu'un seul bouton à la fois
+            knobs.forEach { if (it.learn == key) it.learn = -1 }
+            knobs[learning].learn = key
+            learning = -1
+            Store.saveKnobs(act, knobs)
+            onLearned?.invoke(); onLearned = null
+            return
+        }
+        var hit = false
+        knobs.forEachIndexed { j, k ->
+            if (k.learn != key) return@forEachIndexed
+            val nv = (k.min + (k.max - k.min) * v / 127f).roundToInt().coerceIn(0, 127)
+            if (nv != k.value) {
+                queueCC(k.channel, k.cc, nv)
+                setKnobValue(k.channel, k.cc, nv, j)
+                if (abs(mapped(k, fader.pos) - nv) >= 0.5f) caught.remove(j)
+                hit = true
+            }
+        }
+        if (hit) refreshAll()
     }
 
     /** CC reçu de l'instrument : on connaît maintenant sa valeur réelle. */
@@ -521,6 +733,29 @@ class ControllerPage(private val act: Activity, private val midi: MidiHub, priva
             onChange = { ccHint.text = "→ " + CcNames.of(it) })
         d.row(cc)
         d.body.addView(ccHint)
+
+        d.section(tr("CONTRÔLEUR MIDI (LEARN)", "MIDI CONTROLLER (LEARN)"))
+        val learnTxt = { if (k.learn < 0) tr("Aucun bouton de contrôleur assigné.", "No controller knob assigned.")
+            else tr("Piloté par : canal %02d · CC %d", "Controlled by: channel %02d · CC %d").format(k.learn shr 7, k.learn and 0x7F) }
+        val learnInfo = d.note(learnTxt(), Tdr.WHITE)
+        val learnRow = LinearLayout(c)
+        learnRow.orientation = LinearLayout.HORIZONTAL
+        val bLearn = TdrButton(c, "LEARN", Tdr.GREEN)
+        val bForget = TdrButton(c, tr("OUBLIER", "FORGET"), Tdr.DIM)
+        bLearn.onClick {
+            if (!midi.hasInput) { toast(tr("Choisis d'abord ton contrôleur dans LINK › MIDI IN", "First pick your controller in LINK › MIDI IN")); return@onClick }
+            if (learning == i) { learning = -1; onLearned = null; bLearn.active = false; learnInfo.text = learnTxt(); return@onClick }
+            learning = i
+            bLearn.active = true
+            learnInfo.text = tr("Tourne un bouton de ton contrôleur MIDI…", "Turn a knob on your MIDI controller…")
+            onLearned = { bLearn.active = false; learnInfo.text = learnTxt() }
+        }
+        bForget.onClick { k.learn = -1; learnInfo.text = learnTxt(); Store.saveKnobs(act, knobs) }
+        val ll = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f); ll.rightMargin = c.dpi(6)
+        learnRow.addView(bLearn, ll)
+        learnRow.addView(bForget, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        d.row(learnRow, 38)
+        d.setOnDismissListener { if (learning == i) { learning = -1; onLearned = null } }
 
         d.section(tr("PLAGE DE MODIFICATION", "RANGE"))
         val mn = Stepper(c, "MINIMUM", 0, 127, k.min, editable = true)

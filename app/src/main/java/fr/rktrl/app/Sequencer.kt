@@ -24,15 +24,17 @@ class Step(
     @Volatile var accent: Boolean = false,   // vélocité poussée au maximum
     @Volatile var slide: Boolean = false,    // liée à la note suivante (legato + portamento)
     /** Accord libre posé avec le piano roll : intervalles (> 0) ajoutés à la note ; null = accord de la liste. */
-    @Volatile var extra: IntArray? = null
+    @Volatile var extra: IntArray? = null,
+    /** Jeu « libre » : la note part avec un léger retard dans le pas (0–95 % du pas). 0 = pile sur la grille. */
+    @Volatile var micro: Int = 0
 ) {
     fun reset() {
         on = false; note = 60; vel = 100; dur = Durs.DEFAULT; chord = 0; cond = 0; ratch = 1
-        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null
+        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null; micro = 0
     }
     fun hasExpression() = pan >= 0 || mod >= 0 || bend >= 0 || accent || slide
     fun isDefault() = !on && note == 60 && vel == 100 && dur == Durs.DEFAULT && chord == 0 && cond == 0 && ratch == 1 &&
-        !hasExpression() && extra == null
+        !hasExpression() && extra == null && micro == 0
     /** Toutes les notes du pas (avant transposition de la piste). */
     fun allNotes(): List<Int> {
         val x = extra ?: return Chords.intervals[chord.coerceIn(0, Chords.LAST)].map { note + it }.filter { it in 0..127 }
@@ -49,7 +51,7 @@ class Step(
     }
     fun copyFrom(o: Step) {
         on = o.on; note = o.note; vel = o.vel; dur = o.dur; chord = o.chord; cond = o.cond; ratch = o.ratch
-        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf()
+        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf(); micro = o.micro
     }
 }
 
@@ -444,7 +446,11 @@ class Sequencer(private val midi: MidiHub) {
                                 .toLong().coerceAtLeast(5_000_000L)
                             // SLIDE : la note déborde sur la suivante (legato → glissé sur un synthé mono)
                             if (st.slide) g = maxOf(g, (stepDur * 1.15).toLong())
-                            playTimed(ch, notes, vel, next[ti], g)
+                            if (st.micro > 0) {
+                                // joué « libre » : départ décalé dans le pas
+                                val at = next[ti] + (thisDur * st.micro.coerceIn(0, 95) / 100.0).toLong()
+                                synchronized(offs) { ons.add(On(at, ch, notes, vel, g)) }
+                            } else playTimed(ch, notes, vel, next[ti], g)
                         } else {
                             // ratchet : r notes réparties dans le pas
                             val g = (slot * minOf(pc, 90) / 100.0).toLong().coerceAtLeast(4_000_000L)

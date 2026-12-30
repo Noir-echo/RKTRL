@@ -31,6 +31,8 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     var onThru: ((ch: Int, note: Int, vel: Int) -> Unit)? = null
     /** Une entrée MIDI (clavier maître) est-elle choisie ? */
     var hasInput: () -> Boolean = { false }
+    /** L'entrée est l'appareil LINK (clavier branché sur la machine) : la machine joue déjà la note, pas de THRU. */
+    var inputIsLink: () -> Boolean = { false }
 
     private var current = 0
     private var follow = true
@@ -77,6 +79,19 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     private lateinit var btnB: TdrButton
     private lateinit var btnMute: TdrButton
     private var muteMode = false
+    private var muteTemp = false
+
+    private fun setMuteMode(on: Boolean, temp: Boolean) {
+        muteMode = on
+        muteTemp = on && temp
+        btnMute.active = muteMode
+        btnMute.text = when {
+            !muteMode -> "MUTE"
+            muteTemp -> tr("MUTE ▸ TEMPORAIRE", "MUTE ▸ TEMPORARY")
+            else -> tr("MUTE ▸ PISTES", "MUTE ▸ TRACKS")
+        }
+        tabs.invalidate(); grid.invalidate()
+    }
     private lateinit var btnPlay: TdrButton
     private lateinit var btnKill: TdrButton
     private val ui = Handler(Looper.getMainLooper())
@@ -272,7 +287,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         btnRec = TdrButton(c, "● REC", Tdr.RED).onClick { toggleRec() }
         btnRec.setOnLongClickListener { showRecOptions(); true }
         pair(btnEdit, btnRec, 32)
-        add(TdrButton(c, "AUTO", Tdr.ORANGE).onClick { showAuto() }, 32)
+        add(TdrButton(c, "GENERATE", Tdr.ORANGE).onClick { showAuto() }, 32)
         add(TdrButton(c, tr("EUCLIDIEN", "EUCLIDEAN"), Tdr.VIOLET).onClick { showEuclid() }, 32)
         add(TdrButton(c, "RANDOM", Tdr.MAGENTA).onClick { showRandom() }, 32)
 
@@ -307,10 +322,16 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             paramBtns.add(b)
         }
         btnPlay = TdrButton(c, "▶ PLAY", Tdr.GREEN, "T-01").onClick { seq.toggle(); refreshTransport() }
-        btnMute = TdrButton(c, "MUTE", Tdr.MAGENTA, "M-ON").onClick {
-            muteMode = !muteMode
-            btnMute.active = muteMode
-            btnMute.text = if (muteMode) tr("MUTE ▸ PISTES", "MUTE ▸ TRACKS") else "MUTE"
+        // MUTE : appui = choisir les pistes à couper ; appui long = mode « temporaire » :
+        // au second appui sur MUTE, toutes les pistes coupées reviennent.
+        btnMute = TdrButton(c, "MUTE", Tdr.YELLOW, "M-ON").onClick {
+            if (muteMode && muteTemp) seq.tracks.forEach { it.mute = false; it.releaseRequest = true }
+            setMuteMode(!muteMode, false)
+        }
+        btnMute.setOnLongClickListener {
+            if (muteMode && muteTemp) seq.tracks.forEach { it.mute = false; it.releaseRequest = true }
+            setMuteMode(!muteMode, !muteMode)
+            true
         }
         val btnCtrl = TdrButton(c, if (Tdr.field) "← CONTROLLER" else "◀◀ CONTROLLER", if (Tdr.field) Tdr.ACCENT else Tdr.YELLOW,
             if (Tdr.field) "" else "P-01").onClick { onGoController?.invoke() }
@@ -443,6 +464,8 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             flash[i] = pos >= 0 && pos != lastPos[i] && pos < MAX_STEPS && t.steps[pos].on && !t.mute
             lastPos[i] = pos
         }
+        // page cachée : rien à redessiner (allège le téléphone pendant la lecture)
+        if (!grid.isShown) { refreshTransport(); return }
         if (follow && seq.running && tr.pos >= 0) {
             val p = tr.pos / PAGE_STEPS
             if (p != grid.viewPage) goPage(p)
@@ -800,7 +823,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         if (Settings.inChannel != 0 && ch != Settings.inChannel) return
         val t = tr
         // renvoi vers la machine de la piste, pour entendre ce qu'on joue
-        if (Settings.inThru) {
+        if (Settings.inThru && !inputIsLink()) {
             if (vel > 0) { thruCh[note] = t.channel; onThru?.invoke(t.channel, note, vel) }
             else onThru?.invoke(thruCh.remove(note) ?: t.channel, note, 0)
         }
@@ -942,9 +965,16 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         d.row(row, 40)
         d.note(tr("ACCENT : vélocité au maximum. SLIDE : la note se lie à la suivante (legato + portamento CC65) — idéal pour l'acid.",
             "ACCENT: full velocity. SLIDE: the note ties into the next one (legato + portamento CC65) — great for acid."))
+        val isLast = i == tr.length - 1
+        val bTie = TdrButton(c, if (isLast) tr("LIER À LA PREMIÈRE NOTE ↻", "TIE TO THE FIRST NOTE ↻") else tr("LIER À LA NOTE SUIVANTE", "TIE TO THE NEXT NOTE"), Tdr.YELLOW)
+        bTie.active = st.tie
+        bTie.onClick { bTie.active = !bTie.active }
+        d.row(bTie, 40)
+        d.note(tr("LIER : la note tient jusqu'au pas suivant sans coupure ; si c'est la même note, elle n'est pas rejouée. Sur le dernier pas, la liaison se fait avec la première note de la boucle : plus de saut de son au retour au début.",
+            "TIE: the note holds until the next step with no gap; if it's the same note, it isn't replayed. On the last step, it ties to the first note of the loop: no more jump in the sound when it starts over."))
 
         d.action(tr("EFFACER", "CLEAR"), Tdr.DIM) {
-            st.pan = -1; st.mod = -1; st.bend = -1; st.accent = false; st.slide = false
+            st.pan = -1; st.mod = -1; st.bend = -1; st.accent = false; st.slide = false; st.tie = false
             grid.invalidate(); d.dismiss()
         }
         d.action(tr("ANNULER", "CANCEL"), Tdr.DIM) { d.dismiss() }
@@ -954,7 +984,9 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
             st.bend = if (bend.first.active) (8192 + bend.second.value * 8191 / 100).coerceIn(0, 16383) else -1
             st.accent = bAcc.active
             st.slide = bSl.active
+            st.tie = bTie.active
             st.on = true
+            tr.releaseRequest = true
             grid.invalidate(); tabs.invalidate()
             d.dismiss()
         }
@@ -1051,7 +1083,7 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
     // ------------------------------------------------------------ AUTO
     private fun showAuto() {
         val c: Context = act
-        val d = TdrDialog(c, "AUTO // TRACK ${current + 1}", Tdr.ORANGE)
+        val d = TdrDialog(c, "GENERATE // TRACK ${current + 1}", Tdr.ORANGE)
 
         lateinit var octStep: Stepper
         lateinit var desc: TextView
@@ -1071,8 +1103,8 @@ class SequencerPage(private val act: Activity, private val seq: Sequencer) {
         d.section(tr("3 · COULEUR", "3 · MOOD"))
         d.body.addView(choiceGrid(c, arrayOf(tr("MINEUR", "MINOR"), tr("MAJEUR", "MAJOR")), 2,
             if (aMinor) 0 else 1, Tdr.ORANGE) { aMinor = it == 0 })
-        d.note(tr("AUTO garde tes derniers choix : rouvre-le et GÉNÉRER pour une nouvelle variante. Il règle aussi la longueur et la division de la piste.",
-            "AUTO remembers your last choices: open it again and GENERATE for a new variation. It also sets the track length and division."))
+        d.note(tr("GENERATE garde tes derniers choix : rouvre-le et GÉNÉRER pour une nouvelle variante. Il règle aussi la longueur et la division de la piste.",
+            "GENERATE remembers your last choices: open it again and GENERATE for a new variation. It also sets the track length and division."))
 
         d.action(tr("FERMER", "CLOSE"), Tdr.DIM) { d.dismiss() }
         d.action(tr("GÉNÉRER", "GENERATE"), primary = true) {

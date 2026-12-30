@@ -73,6 +73,15 @@ class MidiHub(private val ctx: Context) {
                 val ch = (status and 0x0F) + 1
                 if (type == 0xB0) { main.post { ccInListeners.forEach { it(ch, first, b) } }; continue }
                 val vel = if (type == 0x90) b else if (type == 0x80) 0 else continue
+                val now = System.nanoTime()
+                // écho : une note que RKTRL vient d'envoyer (séquenceur, THRU…) et que la machine renvoie
+                val sent = sentNotes[((status and 0x0F) shl 7) or first]
+                if (inShared && sent != null && now - sent < 300_000_000L) continue
+                // garde-fou : rafale anormale de notes (boucle MIDI) → on laisse passer le flot sans l'enregistrer
+                if (vel > 0) {
+                    if (now - floodStart > 100_000_000L) { floodStart = now; floodCount = 0 }
+                    if (++floodCount > 24) continue
+                }
                 main.post { noteInListeners.forEach { it(ch, first, vel) } }
             }
         }
@@ -394,11 +403,23 @@ class MidiHub(private val ctx: Context) {
             byteArrayOf((0xE0 or ((ch - 1) and 0x0F)).toByte(), (b and 0x7F).toByte(), ((b shr 7) and 0x7F).toByte()))
     }
 
-    fun noteOn(ch: Int, note: Int, vel: Int) = enqueue(byteArrayOf(
-        (0x90 or ((ch - 1) and 0x0F)).toByte(), (note and 0x7F).toByte(), (vel and 0x7F).toByte()))
+    fun noteOn(ch: Int, note: Int, vel: Int) {
+        sentNotes[(((ch - 1) and 0x0F) shl 7) or (note and 0x7F)] = System.nanoTime()
+        enqueue(byteArrayOf((0x90 or ((ch - 1) and 0x0F)).toByte(), (note and 0x7F).toByte(), (vel and 0x7F).toByte()))
+    }
 
-    fun noteOff(ch: Int, note: Int) = enqueue(byteArrayOf(
-        (0x80 or ((ch - 1) and 0x0F)).toByte(), (note and 0x7F).toByte(), 0))
+    fun noteOff(ch: Int, note: Int) {
+        sentNotes[(((ch - 1) and 0x0F) shl 7) or (note and 0x7F)] = System.nanoTime()
+        enqueue(byteArrayOf((0x80 or ((ch - 1) and 0x0F)).toByte(), (note and 0x7F).toByte(), 0))
+    }
+
+    /** Dernier envoi de chaque note (canal, note) : sert à reconnaître l'écho renvoyé par la machine. */
+    private val sentNotes = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private var floodStart = 0L
+    private var floodCount = 0
+
+    /** L'entrée MIDI est-elle l'appareil LINK lui-même (ex. clavier branché sur le SEQTRAK) ? */
+    val inputIsLink: Boolean get() = inShared
 
     fun realtime(b: Int) = enqueue(byteArrayOf(b.toByte()))
 }

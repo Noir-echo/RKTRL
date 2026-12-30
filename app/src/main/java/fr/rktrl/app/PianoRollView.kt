@@ -87,8 +87,9 @@ class PianoRollView(ctx: Context) : android.view.View(ctx) {
             val n = base + r
             val b = h - r * rh
             val t = b - rh
-            val sel = n in selection
             val black = isBlack(n)
+            // touche jouée par la séquence = enfoncée, comme sous le doigt
+            val sel = n in selection || n in play || held.containsValue(n)
             // touche blanche : bande papier ; touche noire : barre d'encre de 62 % de large
             p.style = Paint.Style.FILL
             p.color = if (sel && !black) Tdr.ACCENT else Tdr.PANEL
@@ -101,11 +102,6 @@ class PianoRollView(ctx: Context) : android.view.View(ctx) {
             p.color = if (Math.floorMod(n, 12) == 0) Tdr.WHITE else Tdr.GRID
             val lw = if (Math.floorMod(n, 12) == 0) sw else dp(1)
             if (!black && !isBlack(n - 1)) canvas.drawRect(0f, b - lw / 2, w, b + lw / 2, p)
-            // repère de lecture
-            if (n in play) {
-                p.color = if (sel) Tdr.WHITE else Tdr.ACCENT
-                canvas.drawCircle(w - dp(8), (t + b) / 2, dp(3), p)
-            }
             // nom de la note
             p.typeface = Tdr.mono
             p.textAlign = Paint.Align.RIGHT
@@ -114,7 +110,7 @@ class PianoRollView(ctx: Context) : android.view.View(ctx) {
             if (!black) {
                 p.color = if (sel) Tdr.WHITE else if (c) Tdr.WHITE else Tdr.DIM
                 p.isFakeBoldText = c
-                canvas.drawText(Tdr.noteName(n), w - dp(if (n in play) 14 else 5), (t + b) / 2 - (p.ascent() + p.descent()) / 2, p)
+                canvas.drawText(Tdr.noteName(n), w - dp(5), (t + b) / 2 - (p.ascent() + p.descent()) / 2, p)
                 p.isFakeBoldText = false
             }
         }

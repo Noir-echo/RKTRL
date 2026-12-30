@@ -26,13 +26,15 @@ class Step(
     /** Accord libre posé avec le piano roll : intervalles (> 0) ajoutés à la note ; null = accord de la liste. */
     @Volatile var extra: IntArray? = null,
     /** Jeu « libre » : la note part avec un léger retard dans le pas (0–95 % du pas). 0 = pile sur la grille. */
-    @Volatile var micro: Int = 0
+    @Volatile var micro: Int = 0,
+    /** Liaison : la note tient jusqu'au pas suivant ; si c'est la même note, elle n'est pas rejouée (même du dernier pas vers le premier). */
+    @Volatile var tie: Boolean = false
 ) {
     fun reset() {
         on = false; note = 60; vel = 100; dur = Durs.DEFAULT; chord = 0; cond = 0; ratch = 1
-        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null; micro = 0
+        pan = -1; mod = -1; bend = -1; accent = false; slide = false; extra = null; micro = 0; tie = false
     }
-    fun hasExpression() = pan >= 0 || mod >= 0 || bend >= 0 || accent || slide
+    fun hasExpression() = pan >= 0 || mod >= 0 || bend >= 0 || accent || slide || tie
     fun isDefault() = !on && note == 60 && vel == 100 && dur == Durs.DEFAULT && chord == 0 && cond == 0 && ratch == 1 &&
         !hasExpression() && extra == null && micro == 0
     /** Toutes les notes du pas (avant transposition de la piste). */
@@ -51,7 +53,7 @@ class Step(
     }
     fun copyFrom(o: Step) {
         on = o.on; note = o.note; vel = o.vel; dur = o.dur; chord = o.chord; cond = o.cond; ratch = o.ratch
-        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf(); micro = o.micro
+        pan = o.pan; mod = o.mod; bend = o.bend; accent = o.accent; slide = o.slide; extra = o.extra?.copyOf(); micro = o.micro; tie = o.tie
     }
 }
 
@@ -78,6 +80,9 @@ class SeqTrack(index: Int) {
     @Volatile var stepNanos = 0L
     /** Pas qui vient d'être enregistré en direct : on ne le rejoue pas à son premier passage (évite le doublon). */
     @Volatile var skipOnce = -1
+    /** Notes liées (TIE) qui tiennent encore, et leur canal. */
+    @Volatile var tieNotes: List<Int> = emptyList()
+    @Volatile var tieCh = 1
     @Volatile var releaseRequest = false
     internal var loop = 0
     internal var counter = 0
@@ -118,7 +123,7 @@ object Durs {
     const val INF = -1
     val pct = intArrayOf(10, 25, 50, 75, 100, 150, 200, 300, 400, 500, 600, 700, 800,
         1000, 1200, 1600, 2000, 2400, 2800, 3200, 4800, 6400, INF)
-    const val DEFAULT = 2                 // 50 %
+    const val DEFAULT = 4                 // 100 % (1 pas)
     val LAST = pct.size - 1
 
     fun isInf(i: Int) = pct[i.coerceIn(0, LAST)] == INF
@@ -230,6 +235,7 @@ class Sequencer(private val midi: MidiHub) {
 
     val tracks = Array(TRACKS) { SeqTrack(it) }
     @Volatile var bpm = 120
+    @Volatile private var uiPending = false
     @Volatile var swing = 50
     @Volatile var running = false
         private set
@@ -286,7 +292,16 @@ class Sequencer(private val midi: MidiHub) {
         main.post { onStep?.invoke() }
     }
 
+    /** Coupe les notes liées (TIE) encore tenues. */
+    private fun releaseTie(tr: SeqTrack) {
+        val t = tr.tieNotes
+        if (t.isEmpty()) return
+        t.forEach { midi.noteOff(tr.tieCh, it) }
+        tr.tieNotes = emptyList()
+    }
+
     private fun release(tr: SeqTrack) {
+        releaseTie(tr)
         if (tr.held.isEmpty()) return
         tr.held.forEach { midi.noteOff(tr.heldCh, it) }
         tr.held = emptyList()
@@ -436,6 +451,22 @@ class Sequencer(private val midi: MidiHub) {
                             tr.held = notes
                             tr.heldCh = ch
                         }
+                    } else if (st.ratch <= 1 && st.micro == 0 && (st.tie || tr.tieNotes.isNotEmpty())) {
+                        // LIAISON : la note tient jusqu'au pas suivant, sans être rejouée si c'est la même
+                        val prev = tr.tieNotes
+                        val same = prev.isNotEmpty() && tr.tieCh == ch && prev == notes
+                        if (tr.held.isNotEmpty()) { tr.held.forEach { midi.noteOff(tr.heldCh, it) }; tr.held = emptyList() }
+                        if (!same) notes.forEach { trigger(ch, it, vel) }
+                        // legato : l'ancienne note s'arrête après le départ de la nouvelle
+                        if (!same) { prev.forEach { if (it !in notes || tr.tieCh != ch) midi.noteOff(tr.tieCh, it) } }
+                        tr.tieNotes = emptyList()
+                        if (st.tie) {
+                            tr.tieNotes = notes; tr.tieCh = ch
+                        } else {
+                            val pc = Durs.pct[st.dur.coerceIn(0, Durs.LAST)]
+                            val g = (if (pc <= 100) thisDur * pc / 100.0 else stepDur * pc / 100.0).toLong().coerceAtLeast(5_000_000L)
+                            synchronized(offs) { notes.forEach { offs.add(Off(next[ti] + g, ch, it)) } }
+                        }
                     } else {
                         release(tr)
                         val pc = Durs.pct[st.dur.coerceIn(0, Durs.LAST)]
@@ -460,6 +491,8 @@ class Sequencer(private val midi: MidiHub) {
                             }
                         }
                     }
+                } else if (tr.tieNotes.isNotEmpty() && !skip) {
+                    releaseTie(tr)
                 } else if (tr.held.isNotEmpty()) {
                     var stillInf = false
                     val s = tr.steps
@@ -484,8 +517,18 @@ class Sequencer(private val midi: MidiHub) {
                 }
             }
 
-            if (changed) main.post { onStep?.invoke() }
-            LockSupport.parkNanos(250_000L)
+            // un seul rafraîchissement d'écran en attente à la fois (évite d'engorger l'interface)
+            if (changed && !uiPending) { uiPending = true; main.post { uiPending = false; onStep?.invoke() } }
+            // dort jusqu'au prochain événement (au plus 1 ms, au moins 0,2 ms)
+            var wake = Long.MAX_VALUE
+            for (ti in 0 until TRACKS) if (next[ti] < wake) wake = next[ti]
+            if (clockOn && nextClock < wake) wake = nextClock
+            synchronized(offs) {
+                for (o in offs) if (o.time < wake) wake = o.time
+                for (o in ons) if (o.time < wake) wake = o.time
+            }
+            val nap = (wake - System.nanoTime()).coerceIn(200_000L, 1_000_000L)
+            LockSupport.parkNanos(nap)
         }
     }
 

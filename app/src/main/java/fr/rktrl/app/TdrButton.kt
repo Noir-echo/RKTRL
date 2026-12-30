@@ -18,13 +18,13 @@ class TdrButton(
 ) : android.view.View(ctx) {
 
     var text: String = text
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     var accent: Int = accent
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     var code: String = code
         set(v) { field = v; invalidate() }
     var active: Boolean = false
-        set(v) { field = v; invalidate() }
+        set(v) { if (field != v) { field = v; invalidate() } }
     /** Toujours écrire en alphabet latin (ex. choix de la langue). */
     var latin: Boolean = false
         set(v) { field = v; invalidate() }

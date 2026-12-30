@@ -152,7 +152,7 @@ object Store {
             if (s.isDefault()) continue
             a.put(JSONArray().put(i).put(if (s.on) 1 else 0).put(s.note).put(s.vel).put(s.dur).put(s.chord).put(s.cond).put(s.ratch)
                 .put(s.pan).put(s.mod).put(s.bend).put(if (s.accent) 1 else 0).put(if (s.slide) 1 else 0)
-                .put(s.extra?.let { x -> JSONArray().also { j -> x.forEach { j.put(it) } } } ?: JSONArray()).put(s.micro))
+                .put(s.extra?.let { x -> JSONArray().also { j -> x.forEach { j.put(it) } } } ?: JSONArray()).put(s.micro).put(if (s.tie) 1 else 0))
         }
         return a
     }
@@ -183,6 +183,7 @@ object Store {
                 s.extra = iv
             }
             s.micro = e.optInt(14, 0).coerceIn(0, 95)
+            s.tie = e.optInt(15, 0) == 1
         }
     }
 

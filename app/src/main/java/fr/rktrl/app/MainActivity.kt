@@ -115,6 +115,7 @@ class MainActivity : Activity() {
         seqPage.onPreview = { ch, n, on -> if (on) midi.noteOn(ch, n, 100) else midi.noteOff(ch, n) }
         seqPage.onThru = { ch, n, v -> if (v > 0) midi.noteOn(ch, n, v) else midi.noteOff(ch, n) }
         seqPage.hasInput = { midi.hasInput }
+        seqPage.inputIsLink = { midi.inputIsLink }
         seqPage.onLink = { showDeviceDialog() }
         fxPage.onLink = { showDeviceDialog() }
 

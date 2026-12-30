@@ -179,7 +179,10 @@ class StepGridView(ctx: Context) : android.view.View(ctx) {
                     pick(touchIdx)
                 } else if (touchIdx >= 0 && !longFired) {
                     val s = tr.steps[touchIdx]
-                    if (!moved && stamp?.invoke(touchIdx) != true) s.on = !s.on
+                    if (!moved && stamp?.invoke(touchIdx) != true) {
+                        // un pas effacé puis retouché repart d'un C4 neuf (pas l'ancienne note)
+                        if (s.on) s.on = false else { s.reset(); s.on = true }
+                    }
                     onEdited?.invoke(touchIdx)
                 }
                 touchIdx = -1
